@@ -293,6 +293,7 @@ def main() -> None:
         local_files_only=True,
     )
     trainer = DistillationTrainer(config, pipe, student, state)
+    finished = False
     try:
         while trainer.cursor.update < config.training.max_updates:
             if trainer.cursor.pack_id is not None:
@@ -317,8 +318,14 @@ def main() -> None:
                 break
             if ready_pack_bytes(state) > config.project.pack_ring_gb * 1024**3:
                 raise RuntimeError("Pack ring exceeded configured disk budget")
+        finished = trainer.cursor.update >= config.training.max_updates
     finally:
         trainer.close()
+    if finished:
+        marker = config.project.workspace / "TRAINING_COMPLETE"
+        temporary = marker.with_suffix(".tmp")
+        temporary.write_text(f"{trainer.cursor.update}\n")
+        temporary.replace(marker)
 
 
 if __name__ == "__main__":

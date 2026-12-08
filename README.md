@@ -153,6 +153,37 @@ poetry run python generate.py \
   --seed 123
 ```
 
+## Docker
+
+The image starts training immediately. `workspace/` stays on the host, so a
+stopped container resumes from the last committed checkpoint. Any stop of
+`train.py` — an error or a clean interruption — waits 30 seconds and starts
+training again. The loop ends only after `max_updates`, when `train.py` writes
+`workspace/TRAINING_COMPLETE`. A container killed by the GPU runtime is
+restarted by `restart: on-failure`.
+
+NVIDIA Container Toolkit is required. Accept FineVideo access, then:
+
+```bash
+cd /path/to/studies4/v5
+export HF_TOKEN=hf_...
+docker compose up --build -d
+docker compose logs -f train
+```
+
+`HF_TOKEN` can also be placed in a local `.env` file next to
+`docker-compose.yml`. Do not commit that file.
+
+When `max_updates` is reached, the entrypoint exits and is not restarted.
+Generation uses the same image without the training entrypoint:
+
+```bash
+docker compose run --rm --entrypoint python train generate.py \
+  --config config/train.yaml \
+  --image girl_project_crop_512x512.jpg \
+  --output /app/workspace/girl_2s.mp4
+```
+
 ## Tests
 
 ```bash
@@ -173,7 +204,6 @@ poetry run python generate.py --config config/train.yaml
 
 This verifies the actual model download, CUDA kernels, structural converter,
 VAE/T5 preprocessing, and image-to-video pipeline on the target machine.
-
 
 poetry run python train.py --config config/train.yaml \
   2>&1 | tee -a workspace/train.log

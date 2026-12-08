@@ -1,0 +1,13 @@
+services:
+  train:
+    build: .
+    image: ltx-general-video-09b
+    gpus: all
+    restart: on-failure
+    shm_size: 16gb
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /app/workspace/cache
+      TRAIN_CONFIG: config/train.yaml
+    volumes:
+      - ./workspace:/app/workspace
