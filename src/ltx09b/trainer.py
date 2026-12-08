@@ -14,31 +14,19 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from diffusers import LTXImageToVideoPipeline, LTXVideoTransformer3DModel
+from PIL import Image
 
 from .checkpoint import CheckpointManager, TrainingCursor
 from .config import TrainConfig
-from .packs import file_sha256, iter_pack_records
+from .distill import condition, euler_step, masked_mean, pack_latents, rollout_window, unpack_latents
+from .model import restore_student
+from .packs import iter_pack_records, load_pack
 from .state import StateDB
 
 
 def stateless_seed(*values: object) -> int:
     text = ":".join(str(value) for value in values)
     return int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:8], "big")
-
-
-def pack_latents(latents: torch.Tensor) -> torch.Tensor:
-    return latents.permute(0, 2, 3, 4, 1).flatten(1, 3)
-
-
-def unpack_latents(
-    tokens: torch.Tensor,
-    frames: int,
-    height: int,
-    width: int,
-) -> torch.Tensor:
-    return tokens.reshape(tokens.shape[0], frames, height, width, -1).permute(
-        0, 4, 1, 2, 3
-    )
 
 
 def shifted_sigma(generator: torch.Generator, mu: float, device: torch.device) -> torch.Tensor:
@@ -77,12 +65,24 @@ class DistillationTrainer:
         self.dtype = torch.bfloat16
         self.teacher = pipe.transformer.to(self.device, self.dtype).eval()
         self.teacher.requires_grad_(False)
-        self.student = student.to(self.device, torch.float32).train()
+        self.student = restore_student(student).to(self.device, torch.float32).train()
         self.student.enable_gradient_checkpointing()
         self.pipe.vae.requires_grad_(False)
         self.pipe.vae.eval()
-        self.pipe.text_encoder.to("cpu")
         self.pipe.vae.to("cpu")
+        self.empty_prompt = torch.load(
+            config.project.workspace / "empty_prompt.pt", map_location="cpu", weights_only=True
+        )
+        # Use the same negative branch in CFG distillation, validation and preview.
+        self.pipe.text_encoder.to(self.device).eval()
+        with torch.no_grad():
+            neg, neg_mask, _, _ = self.pipe.encode_prompt(
+                prompt=[config.generation.negative_prompt], do_classifier_free_guidance=False,
+                max_sequence_length=self.empty_prompt["max_sequence_length"], device=self.device, dtype=self.dtype,
+            )
+        length = int(neg_mask[0].sum())
+        self.cfg_negative = {"prompt_embeds": neg[0, :length], "prompt_mask": neg_mask[0, :length].bool()}
+        self.pipe.text_encoder.to("cpu")
         self.optimizer = torch.optim.AdamW(
             self.student.parameters(),
             lr=config.training.learning_rate,
@@ -114,6 +114,11 @@ class DistillationTrainer:
         if loaded is None:
             self.state.reconcile_checkpoint(0, [], None)
         else:
+            # load_state_dict copies parameters but RoPE has no persistent
+            # tensors. Resume with the head selection of the saved model.
+            saved_config = json.loads((loaded.path / "student" / "config.json").read_text())
+            self.student.register_to_config(_ltx09b_rope=saved_config.get("_ltx09b_rope"))
+            restore_student(self.student)
             dataset_state = loaded.payload["dataset_state"]
             for source in ("openvid", "finevideo"):
                 expected = dataset_state[f"{source}_revision"]
@@ -125,18 +130,14 @@ class DistillationTrainer:
                 dataset_state.get("consumed_pack_ids", []),
                 self.cursor.pack_id,
             )
-        self.empty_prompt = torch.load(
-            config.project.workspace / "empty_prompt.pt",
-            map_location="cpu",
-            weights_only=False,
-        )
-        self.validation_records = torch.load(
-            config.project.workspace / "validation.pt",
-            map_location="cpu",
-            weights_only=False,
-        )["records"]
-        self.best_validation = float(
-            state.get_metadata("best_validation", float("inf"))
+        self.validation_records = load_pack(config.project.workspace / "validation.pt")
+        best = config.project.workspace / "best"
+        previous = best.with_name("best.previous")
+        if not best.exists() and previous.is_dir():
+            previous.replace(best)
+        self.best_validation = (
+            json.loads((best / "metrics.json").read_text())["validation_loss"]
+            if (best / "COMMITTED").exists() else float("inf")
         )
         self.lpips = lpips.LPIPS(net="alex", verbose=False).to(self.device).eval()
         self.lpips.requires_grad_(False)
@@ -151,6 +152,8 @@ class DistillationTrainer:
             "base_shift": float(scheduler_config.get("base_shift", 0.5)),
             "max_shift": float(scheduler_config.get("max_shift", 1.15)),
         }
+        self._schedules = {}
+        self._teacher_references = {}  # CPU only, one per fixed validation video
 
     def close(self) -> None:
         self.state.close()
@@ -206,22 +209,16 @@ class DistillationTrainer:
         mask = source["prompt_mask"].unsqueeze(0).to(self.device)
         return embeds, mask
 
-    def _conditioning_mask(
-        self,
-        record: dict,
-        latent_shape: torch.Size,
-    ) -> torch.Tensor:
-        mask = torch.ones(
-            1,
-            latent_shape[2],
-            latent_shape[3],
-            latent_shape[4],
-            device=self.device,
-            dtype=torch.float32,
-        )
-        if record["mode"] == "i2v":
-            mask[:, 0] = 0.0
-        return mask.flatten(1)
+    def _schedule(self, tokens: int):
+        if tokens not in self._schedules:
+            scheduler = copy.deepcopy(self.pipe.scheduler)
+            steps = self.config.validation.inference_steps
+            scheduler.set_timesteps(
+                sigmas=np.linspace(1.0, 1.0 / steps, steps),
+                device=self.device, mu=calculate_shift(tokens, **self.scheduler_config),
+            )
+            self._schedules[tokens] = (scheduler.timesteps, scheduler.sigmas.to(self.device))
+        return self._schedules[tokens]
 
     def _forward(
         self,
@@ -234,7 +231,7 @@ class DistillationTrainer:
         fps: int,
     ) -> torch.Tensor:
         return model(
-            hidden_states=tokens,
+            hidden_states=tokens.to(prompt_embeds.dtype),
             encoder_hidden_states=prompt_embeds,
             timestep=timesteps,
             encoder_attention_mask=prompt_mask,
@@ -258,8 +255,10 @@ class DistillationTrainer:
             self.device,
             torch.float32,
         )
-        prompt_embeds, prompt_mask = self._prompt(record, validation)
-        generated_mask = self._conditioning_mask(record, clean.shape)
+        rng = random.Random(stateless_seed(
+            self.config.project.seed, record["sample_id"],
+            "validation" if validation else self.cursor.update, "objective",
+        ))
         generator = torch.Generator(device=self.device).manual_seed(
             stateless_seed(
                 self.config.project.seed,
@@ -269,23 +268,34 @@ class DistillationTrainer:
             )
         )
         sequence_length = clean.shape[2] * clean.shape[3] * clean.shape[4]
-        mu = calculate_shift(sequence_length, **self.scheduler_config)
-        sigma = shifted_sigma(generator, mu, self.device)
         noise = torch.randn(
             clean.shape,
             generator=generator,
             device=self.device,
             dtype=clean.dtype,
         )
+        training = self.config.training
+        ramp = min(1.0, (self.cursor.update + 1) / max(1, training.rollout_ramp_updates))
+        if (not validation and record["mode"] != "image"
+                and rng.random() < training.rollout_probability * ramp):
+            return self._rollout_loss(record, noise, rng)
+
+        prompt_embeds, prompt_mask = self._prompt(record, validation)
+        if rng.random() < 0.5:
+            # The continuous sampler almost never sees the pure-noise first step
+            # and doesn't include the scheduler's terminal shift.
+            times, sigmas = self._schedule(sequence_length)
+            index = rng.randrange(len(times))
+            sigma, timestep = sigmas[index], times[index]
+        else:
+            sigma = shifted_sigma(generator, calculate_shift(sequence_length, **self.scheduler_config), self.device)
+            timestep = sigma * self.pipe.scheduler.config.num_train_timesteps
         noisy = (1.0 - sigma) * clean + sigma * noise
-        if record["mode"] == "i2v":
-            noisy[:, :, :1] = clean[:, :, :1]
-        tokens = pack_latents(noisy)
-        token_timesteps = sigma.mul(1000.0).expand(1, tokens.shape[1])
-        token_timesteps = token_timesteps * generated_mask
+        tokens, generated_mask = condition(noisy, record)
+        token_timesteps = timestep * generated_mask
         flow_target = pack_latents(noise - clean)
 
-        with torch.no_grad(), torch.autocast("cuda", dtype=self.dtype):
+        with torch.no_grad(), torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
             teacher_prediction = self._forward(
                 self.teacher,
                 tokens,
@@ -295,7 +305,7 @@ class DistillationTrainer:
                 clean.shape,
                 self.config.data.target_fps,
             )
-        with torch.autocast("cuda", dtype=self.dtype):
+        with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
             student_prediction = self._forward(
                 self.student,
                 tokens,
@@ -306,15 +316,11 @@ class DistillationTrainer:
                 self.config.data.target_fps,
             )
 
-        mask = generated_mask.unsqueeze(-1)
-        denominator = mask.sum().clamp_min(1.0) * student_prediction.shape[-1]
-        kd = ((student_prediction - teacher_prediction).square() * mask).sum()
-        kd = kd / denominator
-        task = ((student_prediction - flow_target).square() * mask).sum()
-        task = task / denominator
+        kd = masked_mean((student_prediction - teacher_prediction).square(), generated_mask)
+        task = masked_mean((student_prediction - flow_target).square(), generated_mask)
         task_weight = self._task_weight()
         total = (1.0 - task_weight) * kd + task_weight * task
-        return {"loss": total, "kd": kd, "task": task, "sigma": sigma}
+        return {"loss": total, "kd": kd, "task": task}
 
     def _padded_prompts(
         self,
@@ -322,8 +328,8 @@ class DistillationTrainer:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         positive = record["prompt_embeds"].to(self.device, self.dtype)
         positive_mask = record["prompt_mask"].to(self.device)
-        negative = self.empty_prompt["prompt_embeds"].to(self.device, self.dtype)
-        negative_mask = self.empty_prompt["prompt_mask"].to(self.device)
+        negative = self.cfg_negative["prompt_embeds"]
+        negative_mask = self.cfg_negative["prompt_mask"]
         length = max(positive.shape[0], negative.shape[0])
 
         def pad(value: torch.Tensor, target: int) -> torch.Tensor:
@@ -339,30 +345,47 @@ class DistillationTrainer:
             pad_mask(negative_mask, length).unsqueeze(0),
         )
 
-    @torch.no_grad()
-    def _cfg_prediction(
-        self,
-        model: LTXVideoTransformer3DModel,
-        tokens: torch.Tensor,
-        token_timesteps: torch.Tensor,
-        record: dict,
-        latent_shape: torch.Size,
-    ) -> torch.Tensor:
-        positive, positive_mask, negative, negative_mask = self._padded_prompts(
-            record
+    def _field(self, model, record, shape, times, mask, scale):
+        # Prepare text once per path. Euler states, CFG differences and losses
+        # stay FP32; autocast only the transformer (as in deployment).
+        pos, pos_mask, neg, neg_mask = self._padded_prompts(record)
+        paired = scale > 1
+        text = torch.cat((neg, pos)) if paired else pos
+        text_mask = torch.cat((neg_mask, pos_mask)) if paired else pos_mask
+        time_mask = torch.cat((mask, mask)) if paired else mask
+
+        def velocity(tokens, i):
+            with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
+                pred = self._forward(
+                    model, torch.cat((tokens, tokens)) if paired else tokens,
+                    times[i] * time_mask, text, text_mask, shape, self.config.data.target_fps,
+                )
+            if not paired:
+                return pred
+            unconditional, conditional = pred.chunk(2)
+            return unconditional + scale * (conditional - unconditional)
+
+        return velocity
+
+    def _rollout_loss(self, record, noise, rng):
+        training = self.config.training
+        state, mask = condition(noise, record)
+        times, sigmas = self._schedule(state.size(1))
+        window = training.rollout_window
+        last_start = len(times) - window
+        # Include the difficult first steps and frequently train all the way to
+        # the clean endpoint, without a 25-step autograd graph or disk cache.
+        start = last_start if rng.random() < 0.25 else rng.randint(0, last_start)
+        scale = rng.uniform(*training.rollout_cfg)
+        terms = rollout_window(
+            state, mask, sigmas,
+            self._field(self.student, record, noise.shape, times, mask, scale),
+            self._field(self.teacher, record, noise.shape, times, mask, scale),
+            start=start, length=window, student_prefix=rng.random() < training.student_prefix_probability,
+            spatial_tokens=noise.size(-1) * noise.size(-2),
         )
-        prediction = self._forward(
-            model,
-            torch.cat([tokens, tokens]),
-            torch.cat([token_timesteps, token_timesteps]),
-            torch.cat([negative, positive]),
-            torch.cat([negative_mask, positive_mask]),
-            torch.Size((2, *latent_shape[1:])),
-            self.config.data.target_fps,
-        )
-        unconditional, conditional = prediction.chunk(2)
-        scale = self.config.validation.guidance_scale
-        return unconditional + scale * (conditional - unconditional)
+        return {"loss": terms["rollout_kd"] + training.trajectory_weight * terms["path"]
+                + training.temporal_weight * terms["temporal"], **terms}
 
     @torch.no_grad()
     def _endpoint(
@@ -371,40 +394,12 @@ class DistillationTrainer:
         record: dict,
         initial: torch.Tensor,
     ) -> torch.Tensor:
-        scheduler = copy.deepcopy(self.pipe.scheduler)
         latent_shape = initial.shape
-        sequence_length = latent_shape[2] * latent_shape[3] * latent_shape[4]
-        mu = calculate_shift(sequence_length, **self.scheduler_config)
-        sigmas = np.linspace(
-            1.0,
-            1.0 / self.config.validation.inference_steps,
-            self.config.validation.inference_steps,
-        )
-        scheduler.set_timesteps(
-            sigmas=sigmas,
-            device=self.device,
-            mu=mu,
-        )
-        state = initial.clone()
-        clean = record["latents"].unsqueeze(0).to(self.device, torch.float32)
-        if record["mode"] == "i2v":
-            state[:, :, :1] = clean[:, :, :1]
-        generated_mask = self._conditioning_mask(record, state.shape)
-        packed = pack_latents(state)
-        for index, timestep in enumerate(scheduler.timesteps):
-            token_timesteps = timestep.expand(1, packed.shape[1]) * generated_mask
-            with torch.autocast("cuda", dtype=self.dtype):
-                prediction = self._cfg_prediction(
-                    model,
-                    packed,
-                    token_timesteps,
-                    record,
-                    state.shape,
-                )
-            delta = (
-                scheduler.sigmas[index + 1] - scheduler.sigmas[index]
-            ).to(self.device, torch.float32)
-            packed = packed + delta * prediction * generated_mask.unsqueeze(-1)
+        packed, mask = condition(initial, record)
+        times, sigmas = self._schedule(packed.size(1))
+        field = self._field(model, record, latent_shape, times, mask, self.config.validation.guidance_scale)
+        for i in range(len(times)):
+            packed = euler_step(packed, field(packed, i), sigmas[i + 1] - sigmas[i], mask)
         return unpack_latents(
             packed,
             latent_shape[2],
@@ -436,43 +431,62 @@ class DistillationTrainer:
             timestep,
             return_dict=False,
         )[0]
-        indices = [video.shape[2] // 2, video.shape[2] - 1]
+        last = video.shape[2] - 1
+        indices = sorted({min(8, last), last // 2, last})
         frames = video[:, :, indices].permute(0, 2, 1, 3, 4)
         frames = frames.reshape(-1, 3, frames.shape[-2], frames.shape[-1])
         return F.interpolate(
             frames.float(),
-            size=(256, 256),
+            size=tuple(max(1, round(256 * side / max(frames.shape[-2:]))) for side in frames.shape[-2:]),
             mode="bilinear",
             align_corners=False,
         ).clamp(-1.0, 1.0)
 
     @torch.no_grad()
-    def endpoint_metrics(self, record: dict) -> dict[str, float]:
+    def endpoint_metrics(self, record: dict, preview: bool = False) -> dict[str, float]:
         clean = record["latents"].unsqueeze(0)
-        generator = torch.Generator(device=self.device).manual_seed(
-            stateless_seed(
-                self.config.project.seed,
-                record["sample_id"],
-                "validation-endpoint",
-            )
-        )
+        sample_id = record["sample_id"]
+        seed = stateless_seed(self.config.project.seed, sample_id, "validation-endpoint")
+        generator = torch.Generator(device=self.device).manual_seed(seed)
         initial = torch.randn(
             clean.shape,
             generator=generator,
             device=self.device,
             dtype=torch.float32,
         )
-        teacher_endpoint = self._endpoint(self.teacher, record, initial)
+        def decode(z):
+            # Some LTX VAE variants inject noise. Pair it too, without
+            # perturbing the RNG sequence restored with the optimizer.
+            with torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else []):
+                torch.random.default_generator.manual_seed(seed)
+                if self.device.type == "cuda":
+                    torch.cuda.manual_seed(seed)
+                return self._decode_frames(z)
+
+        if sample_id not in self._teacher_references:
+            target = self._endpoint(self.teacher, record, initial)
+            self._teacher_references[sample_id] = (target.cpu(), decode(target).cpu())
+        teacher_endpoint, teacher_frames = (v.to(self.device) for v in self._teacher_references[sample_id])
         student_endpoint = self._endpoint(self.student, record, initial)
-        endpoint_mse = F.mse_loss(student_endpoint, teacher_endpoint)
-        student_frames = self._decode_frames(student_endpoint)
-        teacher_frames = self._decode_frames(teacher_endpoint)
+        # Do not reward the student for the first I2V latent: it is copied.
+        first = int(record["mode"] == "i2v")
+        endpoint_mse = F.mse_loss(student_endpoint[:, :, first:], teacher_endpoint[:, :, first:])
+        motion_error = F.l1_loss(student_endpoint.diff(dim=2), teacher_endpoint.diff(dim=2))
+        student_frames = decode(student_endpoint)
         perceptual = self.lpips(student_frames, teacher_frames).mean()
-        self.pipe.vae.to("cpu")
-        torch.cuda.empty_cache()
+        if preview:
+            rows = [torch.cat(list(frames.unbind()), dim=-1) for frames in (teacher_frames, student_frames)]
+            rgb = torch.cat(rows, dim=-2).permute(1, 2, 0).add(1).mul(127.5).round().byte().cpu().numpy()
+            folder = self.config.project.workspace / "previews"
+            folder.mkdir(exist_ok=True)
+            dest = folder / f"{record['mode']}-latest.jpg"
+            tmp = dest.with_suffix(".tmp")
+            Image.fromarray(rgb).save(tmp, format="JPEG", quality=92)
+            tmp.replace(dest)
         return {
             "endpoint_mse": float(endpoint_mse.cpu()),
             "endpoint_lpips": float(perceptual.cpu()),
+            "endpoint_motion_error": float(motion_error.cpu()),
         }
 
     def _optimizer_step(self, divisor: int) -> None:
@@ -482,6 +496,7 @@ class DistillationTrainer:
         torch.nn.utils.clip_grad_norm_(
             self.student.parameters(),
             self.config.training.max_grad_norm,
+            error_if_nonfinite=True,
         )
         self.optimizer.step()
         self.scheduler.step()
@@ -529,10 +544,10 @@ class DistillationTrainer:
         return path
 
     def _save_best(self, metrics: dict[str, float]) -> None:
+        if not math.isfinite(metrics["validation_loss"]):
+            raise FloatingPointError(f"Non-finite endpoint validation at update {self.cursor.update}")
         if metrics["validation_loss"] >= self.best_validation:
             return
-        self.best_validation = metrics["validation_loss"]
-        self.state.set_metadata("best_validation", self.best_validation)
         target = self.config.project.workspace / "best"
         temporary = target.with_name("best.tmp")
         shutil.rmtree(temporary, ignore_errors=True)
@@ -542,44 +557,88 @@ class DistillationTrainer:
             encoding="utf-8",
         )
         (temporary / "COMMITTED").write_text(
-            json.dumps({"config_digest": self.config.digest()}),
+            json.dumps({"config_digest": self.config.digest(), "step": self.cursor.update}),
             encoding="utf-8",
         )
-        shutil.rmtree(target, ignore_errors=True)
+        previous = target.with_name("best.previous")
+        shutil.rmtree(previous, ignore_errors=True)
+        if target.exists():
+            target.replace(previous)
         temporary.replace(target)
+        self.best_validation = metrics["validation_loss"]
+        shutil.rmtree(previous, ignore_errors=True)
 
     @torch.no_grad()
     def validate(self) -> dict[str, float]:
         was_training = self.student.training
         self.student.eval()
         totals = {"kd": 0.0, "task": 0.0}
-        records = self.validation_records
-        for record in records:
-            losses = self.compute_loss(record, validation=True)
-            totals["kd"] += float(losses["kd"].cpu())
-            totals["task"] += float(losses["task"].cpu())
-        count = max(1, len(records))
-        metrics = {
-            "kd": totals["kd"] / count,
-            "task": totals["task"] / count,
-        }
-        endpoint_totals = {"endpoint_mse": 0.0, "endpoint_lpips": 0.0}
-        endpoint_count = min(2, len(records))
-        for record in records[:endpoint_count]:
-            values = self.endpoint_metrics(record)
-            for name in endpoint_totals:
-                endpoint_totals[name] += values[name]
-        for name, value in endpoint_totals.items():
-            metrics[name] = value / max(1, endpoint_count)
-        metrics["validation_loss"] = (
-            metrics["kd"]
-            + 0.25 * metrics["task"]
-            + 0.25 * metrics["endpoint_mse"]
-            + 0.20 * metrics["endpoint_lpips"]
-        )
-        self.student.train(was_training)
+        groups = {}
+        try:
+            for record in self.validation_records:
+                losses = self.compute_loss(record, validation=True)
+                for key in totals:
+                    totals[key] += losses[key].item()
+                if record["mode"] != "image":
+                    group = groups.setdefault(record["mode"], [])
+                    group.append(self.endpoint_metrics(record, preview=not group))
+        finally:
+            self.pipe.vae.to("cpu")
+            self.student.train(was_training)
+        if not groups:
+            raise ValueError("Endpoint validation requires held-out video, not just still images")
+        metrics = {k: v / len(self.validation_records) for k, v in totals.items()}
+        for mode, group in groups.items():
+            metrics[f"{mode}_count"] = len(group)
+            for k in group[0]:
+                metrics[f"{mode}_{k}"] = sum(row[k] for row in group) / len(group)
+        for k in ("endpoint_mse", "endpoint_lpips", "endpoint_motion_error"):
+            metrics[k] = sum(metrics[f"{mode}_{k}"] for mode in groups) / len(groups)
+        # Choose weights for the generated video, not for easy single-step KD.
+        metrics["validation_loss"] = (metrics["endpoint_lpips"] + 0.25 * metrics["endpoint_mse"]
+                                      + 0.10 * metrics["endpoint_motion_error"])
+        metrics["step"] = self.cursor.update
+        metrics["cfg"] = self.config.validation.guidance_scale
         self._save_best(metrics)
+        logdir = self.config.project.workspace / "logs"
+        logdir.mkdir(exist_ok=True)
+        with (logdir / "validation.jsonl").open("a", encoding="utf-8") as log:
+            print(json.dumps(metrics), file=log)
         return metrics
+
+    def smoke_test(self) -> dict[str, float]:
+        record = next((r for r in self.validation_records if r["mode"] == "i2v"), self.validation_records[0])
+        seed = stateless_seed(self.config.project.seed, "smoke-test")
+        noise = torch.randn(
+            (1, *record["latents"].shape), device=self.device,
+            generator=torch.Generator(device=self.device).manual_seed(seed),
+        )
+        self.student.train()
+        self.optimizer.zero_grad(set_to_none=True)
+        torch.cuda.reset_peak_memory_stats(self.device)
+        try:
+            regular = self.compute_loss(record, validation=True)["loss"]
+            regular.backward()
+            self.optimizer.zero_grad(set_to_none=True)
+            terms = self._rollout_loss(record, noise, random.Random(seed))
+            terms["loss"].backward()
+            norm = torch.nn.utils.clip_grad_norm_(self.student.parameters(), float("inf"), error_if_nonfinite=True)
+            if norm.item() == 0:
+                raise RuntimeError("Rollout did not produce a student gradient")
+            result = {
+                "regular_loss": regular.item(),
+                "grad_norm": norm.item(),
+                **{k: v.item() for k, v in terms.items()},
+            }
+            self.optimizer.zero_grad(set_to_none=True)
+            self.student.eval()
+            result.update(self.endpoint_metrics(record, preview=True))
+            result["peak_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
+            return result
+        finally:
+            self.student.train()
+            self.pipe.vae.to("cpu")
+            self.optimizer.zero_grad(set_to_none=True)
 
     def train_pack(self, pack_row: object) -> bool:
         pack_id = pack_row["pack_id"]
@@ -588,51 +647,47 @@ class DistillationTrainer:
         self.cursor.pack_id = pack_id
         self.state.set_pack_status(pack_id, "leased")
         accumulated = 0
-        running = {"loss": 0.0, "kd": 0.0, "task": 0.0}
-        running_count = 0
+        training = self.config.training
+        running, counts = {}, {}
 
         for index, record in iter_pack_records(path, start):
             self.cursor.record_offset = index + 1
-            if record["split"] == "validation":
-                continue
-            losses = self.compute_loss(record)
-            losses["loss"].backward()
-            accumulated += 1
-            self.cursor.microbatch = accumulated
-            for name in running:
-                running[name] += float(losses[name].detach().cpu())
-            running_count += 1
+            at_end = self.cursor.record_offset == pack_row["records"]
+            if record["split"] == "train":
+                losses = self.compute_loss(record)
+                losses["loss"].backward()
+                for name, value in losses.items():
+                    running[name] = running.get(name, 0.0) + value.detach().item()
+                    counts[name] = counts.get(name, 0) + 1
+                del losses
+                accumulated += 1
+                self.cursor.microbatch = accumulated
 
-            if accumulated == self.config.training.gradient_accumulation:
+            updated = accumulated > 0 and (accumulated == training.gradient_accumulation or at_end)
+            if updated:
                 self._optimizer_step(accumulated)
                 accumulated = 0
-                if self.cursor.update % self.config.training.log_every == 0:
-                    print(
-                        f"step={self.cursor.update} "
-                        f"loss={running['loss'] / running_count:.6f} "
-                        f"kd={running['kd'] / running_count:.6f} "
-                        f"task={running['task'] / running_count:.6f}"
-                    )
-                    running = {"loss": 0.0, "kd": 0.0, "task": 0.0}
-                    running_count = 0
-                if self.cursor.update % self.config.training.checkpoint_every == 0:
-                    self._checkpoint()
-                if (
-                    self.cursor.update % self.config.training.validate_every == 0
-                ):
-                    print("validation:", self.validate())
-                if self.cursor.update >= self.config.training.max_updates:
-                    break
-
-        if accumulated:
-            self._optimizer_step(accumulated)
-        self.state.set_pack_status(
-            pack_id,
-            "consumed_pending_checkpoint",
-            self.cursor.update,
-        )
-        self.cursor.pack_id = None
-        self.cursor.record_offset = 0
-        self._checkpoint()
-        print("validation:", self.validate())
-        return self.cursor.update >= self.config.training.max_updates
+            step = self.cursor.update
+            if at_end:
+                self.state.set_pack_status(pack_id, "consumed_pending_checkpoint", step)
+                self.cursor.pack_id = None
+                self.cursor.record_offset = 0
+            if updated and step % training.log_every == 0:
+                summary = " ".join(f"{k}={v / counts[k]:.6f}" for k, v in running.items())
+                print(f"step={step} phase={self.cursor.phase} {summary}", flush=True)
+                running.clear()
+                counts.clear()
+            done = step >= training.max_updates
+            if updated and (step == min(training.checkpoint_every, training.validate_every)
+                            or step % training.validate_every == 0 or done):
+                print("validation:", self.validate(), flush=True)
+            # Keep packs replayable until committed. Under disk pressure commit
+            # early rather than accumulating a large ring between saves.
+            pressure = at_end and sum(
+                row["bytes"] for row in self.state.packs_with_status("consumed_pending_checkpoint")
+            ) >= self.config.project.pack_ring_gb * 1024**3 / 4
+            if pressure or (updated and (step % training.checkpoint_every == 0 or done)):
+                self._checkpoint()
+            if done:
+                return True  # If only part of the pack was used, its offset is in the checkpoint.
+        return False

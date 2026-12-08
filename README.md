@@ -24,8 +24,11 @@ with the teacher is not expected.
 The converter selects residual channels using calibration activations, selects
 complete attention heads, prunes each FFN independently, handles grouped AdaLN
 tensors, and retains 24 evenly distributed teacher blocks. Because reducing
-width changes the global LTX RoPE basis, the converted model requires the
-configured repair phase before meaningful evaluation.
+width changes the stock LTX rotary position encoding, this student uses the
+teacher's rotations for exactly the Q/K channels that survived pruning. The
+head indices live in the exported transformer config; `train.py` and
+`generate.py` apply them when loading. No parameters are added. This is a
+warm start, not a function-preserving conversion.
 
 ## Data and licenses
 
@@ -66,7 +69,11 @@ The full datasets are never downloaded.
 
 1. Download one source shard into `workspace/raw/*.partial`.
 2. Verify its revision and SHA-256 when provided.
-3. Decode deterministic clips and create BF16 latent/text packs.
+3. Decode deterministic clips and create latent/text packs. Video buckets
+   must fit the actual source duration and aspect; EOF is not padded into fake
+   motion. Each I2V record also contains the separately encoded first RGB frame,
+   using the same single-image VAE path as generation. T2V and still-image
+   records have no first-frame clamp.
 4. Atomically publish all packs from the shard in SQLite.
 5. Delete the raw shard.
 6. Train packs in deterministic order.
@@ -107,8 +114,74 @@ The first normal run:
 4. runs the repair phase;
 5. continues the main phase to `max_updates`.
 
-Edit `config/train.yaml` before creating a workspace. Configuration changes
-after checkpoints exist intentionally fail the strict resume signature.
+Real clips still teach flow matching and single-step teacher predictions. From
+the start, a growing share of **video** microbatches (up to 25% over the first
+2,000 updates) also trains on the 25-step inference schedule. The teacher follows
+its own trajectory from the same noise and caption as the student. A three-step
+student window starts after either a teacher or student prefix. Its losses match
+the teacher's local velocity on the student's input, the end of the window, and
+changes between video frames. One quarter of window draws explicitly ends at
+the final clean latent. Only the window retains activations for backward. This
+costs extra forwards, but does not cache trajectories on disk. Images keep the
+ordinary one-step objective. CFG uses the configured negative prompt.
+
+The first full validation is at update 250, then every 1,000 updates and at
+completion (defaults). It uses the same held-out videos, noise, prompts and CFG
+2 as the default preview; teacher endpoints are reused in RAM. Inspect:
+
+- `workspace/previews/i2v-latest.jpg` and `t2v-latest.jpg`: teacher above,
+  student below; early, middle and final decoded frames.
+- `workspace/logs/validation.jsonl`: step, per-mode endpoint LPIPS, MSE and
+  motion error. The best export uses these full-generation distances, averaged
+  equally across available video modes. Single-step KD is diagnostic only.
+  These scores aren't directly comparable to the old two-clip evaluation.
+
+Edit `config/train.yaml` before creating a workspace. Changes to training or
+data settings require a new run; moving the same workspace to another mount or
+changing the preview image does not. After initialization, you can exercise
+both objectives and measure peak memory on your GPU **without an optimizer
+step** using `poetry run python train.py --smoke-test`. It also renders one
+paired endpoint preview, so you have an initialization baseline before training.
+
+## Чистый старт после старого обучения v5
+
+Новый код не продолжает старый прогон: изменились данные I2V, инициализация
+RoPE, objective и критерий `best`. Сначала остановите старый процесс обучения;
+если он в Docker, из `v5/` выполните `docker compose stop train`. Иначе
+entrypoint может заново создать файлы во время очистки. Программа не удаляет
+старый прогон за вас.
+
+До удаления, если хотите проверить старый результат, запустите **новым**
+`generate.py` два раза: `--weights best --output outputs/old-best.mp4` и
+`--weights teacher --output outputs/teacher.mp4`, не меняя seed/prompt/CFG.
+Для старого best шаг может быть неизвестен; источник всё равно будет записан.
+В Docker перед этой проверкой пересоберите образ (`docker compose build train`)
+и запускайте `generate.py` через `docker compose run --rm --no-deps --entrypoint
+python train generate.py ...`, не поднимая старое обучение.
+
+Для старта с нуля удалите **только состояние прогона** (Linux/WSL, находясь в
+`v5/`, `workspace/` — каталог из штатного конфига):
+
+```bash
+rm -rf -- workspace/checkpoints workspace/best workspace/best.tmp workspace/best.previous \
+  workspace/initial_student workspace/initial_student.tmp workspace/initial_student.old \
+  workspace/packs workspace/raw
+rm -f -- workspace/calibration.safetensors workspace/empty_prompt.pt workspace/empty_prompt.pt.partial \
+  workspace/validation.pt workspace/validation.pt.partial \
+  workspace/state.sqlite workspace/state.sqlite-wal workspace/state.sqlite-shm workspace/state.sqlite-journal \
+  workspace/TRAINING_COMPLETE workspace/TRAINING_COMPLETE.tmp
+```
+
+`workspace/train.log`, `workspace/logs/` и `workspace/previews/` можно перенести
+или удалить отдельно, чтобы не смешивать метрики двух прогонов. `outputs/` и
+старые MP4 можно оставить для сравнения. **Сохраните `workspace/cache/`,
+HF-токен, `.env`, окружение и исходный JPG**: повторно загружать модель и T5
+не нужно. Не удаляйте `workspace/` целиком. Старые `v1`–`v4` не участвуют.
+
+Далее либо `poetry run python train.py --config config/train.yaml`, либо
+`docker compose up --build -d train`. Для проверки установки в Docker перед
+долгим запуском: `docker compose build train`, затем
+`docker compose run --rm --no-deps --entrypoint python train train.py --smoke-test`.
 
 ## Resume semantics
 
@@ -130,8 +203,13 @@ and package versions.
 
 ## Two-second image-to-video generation
 
-After calibration, generation can use the initialized student. After training,
-it prefers `workspace/best`, then the latest checkpoint.
+After calibration, use `--weights initial` explicitly to diagnose initialization.
+Normal preview uses matching trained `best`, then matching `latest`, and fails
+if neither is usable. It never silently renders the untrained model. `--weights
+best` or `--weights latest` is an explicit choice (also for diagnosing a legacy
+export); `--weights teacher` uses the pinned 2B reference. Each video has a
+`.mp4.json` sidecar with the actual weight source, step when known, image,
+prompt, seed, CFG, schedule and video hash.
 
 ```bash
 poetry run python generate.py \
@@ -181,7 +259,7 @@ Generation uses the same image without the training entrypoint:
 docker compose run --rm --entrypoint python train generate.py \
   --config config/train.yaml \
   --image girl_project_crop_512x512.jpg \
-  --output /app/workspace/girl_2s.mp4
+  --weights best --output /app/outputs/girl_2s.mp4
 ```
 
 ## Tests
@@ -191,19 +269,20 @@ poetry run pytest
 poetry run ruff check .
 ```
 
-The tests cover grouped AdaLN/channel slicing, pack state reconciliation,
-same-step checkpoint replacement, and a fault-injection comparison between an
-uninterrupted run and `checkpoint → restart`.
+The offline CPU tests use small transformers and synthetic inputs. They cover
+pruning/RoPE save and reload, I2V input encoding, rollout gradients and masks,
+numerical agreement with the Diffusers I2V pipeline, both validation modes,
+checkpoint provenance and interrupted training. They do not measure video quality
+on the full model.
 
 Before a long run, also perform:
 
 ```bash
-poetry run python train.py --config config/train.yaml --calibrate-only
-poetry run python generate.py --config config/train.yaml
+poetry run python train.py --config config/train.yaml --smoke-test
+poetry run python generate.py --config config/train.yaml --weights initial --output outputs/initial.mp4
 ```
 
 This verifies the actual model download, CUDA kernels, structural converter,
 VAE/T5 preprocessing, and image-to-video pipeline on the target machine.
 
-poetry run python train.py --config config/train.yaml \
-  2>&1 | tee -a workspace/train.log
+For a persistent console log: `poetry run python -u train.py 2>&1 | tee -a workspace/train.log`.

@@ -386,3 +386,11 @@ class StateDB:
 
     def all_packs(self) -> list[sqlite3.Row]:
         return list(self.connection.execute("SELECT * FROM packs"))
+
+    def relocate_packs(self, folder: Path) -> None:
+        # A host path stored in SQLite can have a different prefix inside Docker.
+        with self.transaction() as connection:
+            for row in connection.execute("SELECT pack_id, path FROM packs WHERE status != 'deleted'").fetchall():
+                path = folder / (row["pack_id"] + ".pt")
+                if str(path) != row["path"]:
+                    connection.execute("UPDATE packs SET path=? WHERE pack_id=?", (str(path), row["pack_id"]))

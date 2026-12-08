@@ -34,7 +34,8 @@ data:
   i2v_probability: 0.50
   pack_target_mb: 768
   shuffle_seed: 42
-  max_caption_tokens: 256
+  # Match the T5 padding length used by the pinned image-to-video pipeline.
+  max_caption_tokens: 128
   target_fps: 25
   buckets:
     - [512, 512, 49]
@@ -56,6 +57,14 @@ training:
   task_loss_weight_repair: 0.10
   task_loss_weight_main: 0.30
   caption_dropout: 0.10
+  # On video microbatches only. Keep real-video flow and one-step KD as anchors.
+  rollout_probability: 0.25
+  rollout_ramp_updates: 2000
+  rollout_window: 3
+  student_prefix_probability: 0.50
+  rollout_cfg: [1.0, 3.0]
+  trajectory_weight: 1.0
+  temporal_weight: 0.15
   checkpoint_every: 250
   validate_every: 1000
   log_every: 10
@@ -63,7 +72,7 @@ training:
 
 validation:
   samples: 8
-  guidance_scale: 3.0
+  guidance_scale: 2.0
   inference_steps: 25
 
 generation:

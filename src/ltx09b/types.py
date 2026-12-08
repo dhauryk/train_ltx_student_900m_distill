@@ -14,6 +14,8 @@ class SourceItem:
     attribution: dict[str, str]
     start_seconds: float | None = None
     end_seconds: float | None = None
+    # All scenes of one FineVideo source must land on the same side of the split.
+    split_group: str | None = None
 
 
 @dataclass(frozen=True)

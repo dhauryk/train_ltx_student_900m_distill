@@ -11,6 +11,7 @@ import torch
 from diffusers import LTXImageToVideoPipeline, LTXVideoTransformer3DModel
 
 from ltx09b.config import TrainConfig, load_config
+from ltx09b.distill import condition
 from ltx09b.model import (
     ActivationCalibrator,
     build_student,
@@ -29,7 +30,6 @@ from ltx09b.state import StateDB
 from ltx09b.trainer import (
     DistillationTrainer,
     calculate_shift,
-    pack_latents,
     stateless_seed,
 )
 
@@ -41,6 +41,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", default="config/train.yaml")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--calibrate-only", action="store_true")
+    parser.add_argument("--smoke-test", action="store_true",
+                        help="After initialization, run regular and rollout backward without updating weights.")
     return parser.parse_args()
 
 
@@ -117,25 +119,14 @@ def calibration_kwargs(
     shift = torch.exp(torch.tensor(mu, device=device))
     sigma = shift / (shift + (1.0 / raw_sigma - 1.0))
     noisy = (1.0 - sigma) * clean + sigma * noise
-    generated = torch.ones(
-        1,
-        clean.shape[2],
-        clean.shape[3],
-        clean.shape[4],
-        device=device,
-    )
-    if record["mode"] == "i2v":
-        noisy[:, :, :1] = clean[:, :, :1]
-        generated[:, 0] = 0.0
-    tokens = pack_latents(noisy)
-    mask = generated.flatten(1)
+    tokens, mask = condition(noisy, record)
     prompt_embeds = record["prompt_embeds"].unsqueeze(0).to(
         device,
         torch.bfloat16,
     )
     prompt_mask = record["prompt_mask"].unsqueeze(0).to(device)
     return {
-        "hidden_states": tokens,
+        "hidden_states": tokens.to(torch.bfloat16),
         "encoder_hidden_states": prompt_embeds,
         "timestep": sigma.mul(1000).expand(1, tokens.shape[1]) * mask,
         "encoder_attention_mask": prompt_mask,
@@ -232,13 +223,30 @@ def clean_orphan_packs(config: TrainConfig, state: StateDB) -> None:
             path.unlink(missing_ok=True)
 
 
+def bind_run(config: TrainConfig, state: StateDB) -> None:
+    """Reject a mixed run before cleaning or interpreting its old cursor/packs."""
+    digest = config.digest()
+    existing = state.get_metadata("training_digest")
+    if existing is None:
+        old = any((config.project.workspace / name).exists() for name in (
+            "validation.pt", "best/COMMITTED", "checkpoints/LATEST", "TRAINING_COMPLETE",
+        )) or (config.student.initialization_path / "COMMITTED").exists() or state.all_packs()
+        if not old:
+            state.set_metadata("training_digest", digest)
+            return
+    if existing != digest:
+        raise RuntimeError("Incompatible training state. Keep workspace/cache; see 'Чистый старт' in README.md.")
+
+
 def main() -> None:
     args = parse_args()
     config = load_config(args.config)
     os.environ.setdefault("HF_HOME", str(config.project.workspace / "cache"))
     config.project.workspace.mkdir(parents=True, exist_ok=True)
     state = StateDB(config.project.workspace / "state.sqlite")
+    bind_run(config, state)
     state.recover()
+    state.relocate_packs(config.project.workspace / "packs")
     clean_interrupted_raw(config)
     clean_orphan_packs(config, state)
     if (
@@ -295,6 +303,9 @@ def main() -> None:
     trainer = DistillationTrainer(config, pipe, student, state)
     finished = False
     try:
+        if args.smoke_test:
+            print("smoke:", trainer.smoke_test())
+            return
         while trainer.cursor.update < config.training.max_updates:
             if trainer.cursor.pack_id is not None:
                 pack = state.get_pack(trainer.cursor.pack_id)
@@ -313,6 +324,8 @@ def main() -> None:
                     pipe.text_encoder.to("cpu")
                     pipe.vae.to("cpu")
                     ready = state.ready_packs()
+                    if not ready:  # Some shards contain no usable clips.
+                        continue
                 pack = ready[0]
             if trainer.train_pack(pack):
                 break

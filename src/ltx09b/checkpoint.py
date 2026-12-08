@@ -5,14 +5,22 @@ import json
 import os
 import platform
 import random
-import re
 import shutil
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from diffusers import LTXVideoTransformer3DModel
+
+if TYPE_CHECKING:
+    from diffusers import LTXVideoTransformer3DModel
+
+
+_STEP_GLOB = "step_" + "[0-9]" * 9
+_FORMAT_VERSION = 2
 
 
 @dataclass
@@ -39,47 +47,90 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _fsync_directory(path: Path) -> None:
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _fsync_tree(root: Path) -> None:
-    for path in root.rglob("*"):
-        if path.is_file():
-            with path.open("rb") as handle:
+    for folder, _, names in os.walk(root, topdown=False):
+        for name in names:
+            # Windows requires a writable descriptor for fsync.
+            with (Path(folder) / name).open("rb+") as handle:
                 os.fsync(handle.fileno())
+        _fsync_directory(Path(folder))
 
 
 def _runtime_versions() -> dict[str, str]:
-    return {
+    versions = {
         "python": platform.python_version(),
-        "torch": torch.__version__,
+        "torch": str(torch.__version__),
         "cuda": str(torch.version.cuda),
+        "numpy": np.__version__,
+    }
+    packages = ("torchvision", "diffusers", "transformers", "accelerate", "datasets", "safetensors")
+    for package in packages:
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            versions[package] = "not installed"
+    return versions
+
+
+def _data_files(root: Path) -> dict[str, Path]:
+    return {
+        path.relative_to(root).as_posix(): path
+        for path in root.rglob("*")
+        if path.is_file() and path not in (root / "COMMITTED", root / "hashes.json")
     }
 
 
+def _check_pack_cursor(pack_id: str | None, record_offset: int) -> None:
+    if pack_id is not None and not isinstance(pack_id, str):
+        raise ValueError("Invalid checkpoint pack_id")
+    if type(record_offset) is not int or record_offset < 0:
+        raise ValueError("Invalid checkpoint record_offset")
+
+
 class CheckpointManager:
-    def __init__(self, root: Path, config_digest: str, keep: int = 2):
+    def __init__(
+        self, root: Path, config_digest: str, keep: int = 2, *, read_only: bool = False
+    ):
+        if keep < 1:
+            raise ValueError("keep must be at least one")
         self.root = root
         self.config_digest = config_digest
         self.keep = keep
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._recover_transactions()
+        self.read_only = read_only
+        if not read_only:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self._recover_transactions()
+
+    def _directories(self, suffix: str = "") -> list[Path]:
+        return sorted(p for p in self.root.glob(_STEP_GLOB + suffix) if p.is_dir())
 
     def _recover_transactions(self) -> None:
-        for path in self.root.glob("step_*.tmp"):
-            shutil.rmtree(path, ignore_errors=True)
-        for backup in self.root.glob("step_*.old"):
-            target = backup.with_name(backup.name.removesuffix(".old"))
-            if target.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-            else:
+        for path in self._directories(".tmp"):
+            shutil.rmtree(path)
+        (self.root / "LATEST.tmp").unlink(missing_ok=True)
+        for backup in self._directories(".old"):
+            target = backup.with_suffix("")
+            if not target.exists():
                 backup.replace(target)
+            elif self._valid(target):
+                shutil.rmtree(backup)
+            elif self._valid(backup):
+                shutil.rmtree(target)
+                backup.replace(target)
+            # If neither is readable for this run, don't guess. Eviction may
+            # discard them only after verifying a separate resume point.
 
     def committed(self) -> list[Path]:
-        return sorted(
-            path
-            for path in self.root.iterdir()
-            if path.is_dir()
-            and re.fullmatch(r"step_\d{9}", path.name)
-            and (path / "COMMITTED").exists()
-        )
+        return [path for path in self._directories() if (path / "COMMITTED").is_file()]
 
     def latest(self) -> Path | None:
         for path in reversed(self.committed()):
@@ -87,23 +138,63 @@ class CheckpointManager:
                 return path
         return None
 
+    def _metadata(self, path: Path) -> tuple[dict, dict]:
+        raw = (path / "COMMITTED").read_bytes()
+        marker = json.loads(raw)
+        if not isinstance(marker, dict) or marker.get("config_digest") != self.config_digest:
+            raise ValueError("Wrong checkpoint config digest")
+        fmt = marker.get("format_version", 1)
+        if type(fmt) is not int or fmt not in (1, _FORMAT_VERSION):
+            raise ValueError("Unsupported checkpoint format")
+        if fmt != 1 or "step" in marker:
+            step = marker.get("step")
+            if type(step) is not int or f"step_{step:09d}" != path.stem:
+                raise ValueError("Checkpoint step does not match directory")
+        hashes = json.loads((path / "hashes.json").read_bytes())
+        if not isinstance(hashes, dict):
+            raise ValueError("Invalid checkpoint manifest")
+        # Older Windows writers used native path separators.
+        hashes = {name.replace("\\", "/"): digest for name, digest in hashes.items()}
+        if "training.pt" not in hashes or not any(name.startswith("student/") for name in hashes):
+            raise ValueError("Incomplete checkpoint manifest")
+        if fmt == _FORMAT_VERSION:
+            if hashes.pop("COMMITTED", None) != hashlib.sha256(raw).hexdigest():
+                raise ValueError("Damaged checkpoint marker")
+            _check_pack_cursor(marker["pack_id"], marker["record_offset"])
+        return marker, hashes
+
     def _valid(self, path: Path) -> bool:
         try:
-            committed = json.loads(
-                (path / "COMMITTED").read_text(encoding="utf-8")
+            _, hashes = self._metadata(path)
+            files = _data_files(path)
+            return files.keys() == hashes.keys() and all(
+                _sha256(file) == hashes[name] for name, file in files.items()
             )
-            if committed["config_digest"] != self.config_digest:
-                return False
-            hashes_path = path / "hashes.json"
-            if not hashes_path.exists():
-                return False
-            hashes = json.loads(hashes_path.read_text(encoding="utf-8"))
-            return all(
-                (path / name).exists() and _sha256(path / name) == digest
-                for name, digest in hashes.items()
-            )
-        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        except (OSError, ValueError, KeyError):
             return False
+
+    def _reserve_slot(self, target: Path) -> None:
+        checkpoints = self._directories()
+        unresolved = self._directories(".old")
+        # keep=1 still needs a rollback copy until the new generation commits.
+        evictions = max(0, len(checkpoints) + 1 - max(2, self.keep))
+        if not evictions and not unresolved:
+            return
+
+        # Before destroying an alternative, verify the copy we intend to
+        # keep. A previously verified checkpoint may since have been damaged.
+        # Prefer a distinct step so same-step publication keeps a fallback.
+        candidates = [p for p in reversed(checkpoints) if p != target]
+        if target in checkpoints:
+            candidates.append(target)
+        anchor = next((p for p in candidates if self._valid(p)), None)
+        if anchor is None:
+            raise RuntimeError("Cannot evict checkpoints: no verified rollback checkpoint")
+        for backup in unresolved:
+            shutil.rmtree(backup)
+        victims = sorted((p for p in checkpoints if p != anchor), key=lambda p: (p != target, p))
+        for path in victims[:evictions]:
+            shutil.rmtree(path)
 
     def save(
         self,
@@ -114,88 +205,130 @@ class CheckpointManager:
         cursor: TrainingCursor,
         dataset_state: dict,
     ) -> Path:
-        name = f"step_{cursor.update:09d}"
-        target = self.root / name
-        checkpoints = [
-            path for path in self.committed() if path != target
-        ]
-        while len(checkpoints) >= self.keep:
-            shutil.rmtree(checkpoints.pop(0))
-        temporary = self.root / f"{name}.tmp"
-        shutil.rmtree(temporary, ignore_errors=True)
-        temporary.mkdir(parents=True)
+        if self.read_only:
+            raise PermissionError("Cannot save with a read-only checkpoint manager")
+        cursor_state = asdict(cursor)
+        step = cursor_state["update"]
+        if type(step) is not int or not 0 <= step <= 999_999_999:
+            raise ValueError("Invalid checkpoint step")
+        _check_pack_cursor(cursor_state["pack_id"], cursor_state["record_offset"])
 
+        target = self.root / f"step_{step:09d}"
+        temporary = target.with_suffix(".tmp")
+        backup = target.with_suffix(".old")
+        self._recover_transactions()
+        self._reserve_slot(target)
+        temporary.mkdir()
+        try:
+            self._write_generation(
+                temporary, student, optimizer, scheduler, scaler, cursor_state, dataset_state
+            )
+            replacing = target.exists()
+            if replacing:
+                target.replace(backup)
+            try:
+                if replacing:
+                    _fsync_directory(self.root)
+                temporary.replace(target)  # Publication point; LATEST is only a hint.
+            except BaseException:
+                if replacing and not target.exists():
+                    backup.replace(target)
+                    _fsync_directory(self.root)
+                raise
+            _fsync_directory(self.root)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary)
+
+        if backup.exists():
+            shutil.rmtree(backup)
+        if self.keep == 1:
+            for path in self._directories():
+                if path != target:
+                    shutil.rmtree(path)
+        latest_tmp = self.root / "LATEST.tmp"
+        try:
+            latest_tmp.write_text(target.name, encoding="utf-8")
+            latest_tmp.replace(self.root / "LATEST")
+        finally:
+            latest_tmp.unlink(missing_ok=True)
+        return target
+
+    def _write_generation(
+        self,
+        temporary: Path,
+        student: LTXVideoTransformer3DModel,
+        optimizer: torch.optim.Optimizer,
+        scheduler: torch.optim.lr_scheduler.LRScheduler,
+        scaler: torch.amp.GradScaler,
+        cursor: dict,
+        dataset_state: dict,
+    ) -> None:
         student.save_pretrained(
             temporary / "student",
             safe_serialization=True,
         )
+        versions = _runtime_versions()
         payload = {
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
             "scaler": scaler.state_dict(),
-            "cursor": asdict(cursor),
+            "cursor": cursor,
             "dataset_state": dataset_state,
             "config_digest": self.config_digest,
             "python_rng": random.getstate(),
             "numpy_rng": np.random.get_state(),
             "torch_rng": torch.get_rng_state(),
             "cuda_rng": torch.cuda.get_rng_state_all(),
-            "versions": _runtime_versions(),
+            "versions": versions,
         }
         torch.save(payload, temporary / "training.pt")
-        hashes = {
-            str(path.relative_to(temporary)): _sha256(path)
-            for path in temporary.rglob("*")
-            if path.is_file()
+        files = _data_files(temporary)
+        if "training.pt" not in files or not any(name.startswith("student/") for name in files):
+            raise RuntimeError("Checkpoint is missing model or training state")
+        hashes = {name: _sha256(path) for name, path in files.items()}
+        marker = {
+            "format_version": _FORMAT_VERSION,
+            "step": cursor["update"],
+            "pack_id": cursor["pack_id"],
+            "record_offset": cursor["record_offset"],
+            "config_digest": self.config_digest,
+            "versions": versions,
         }
+        raw = json.dumps(marker, indent=2).encode("utf-8")
+        hashes["COMMITTED"] = hashlib.sha256(raw).hexdigest()
         (temporary / "hashes.json").write_text(
             json.dumps(hashes, indent=2),
             encoding="utf-8",
         )
+        (temporary / "COMMITTED").write_bytes(raw)
         _fsync_tree(temporary)
-        (temporary / "COMMITTED").write_text(
-            json.dumps(
-                {
-                    "step": cursor.update,
-                    "config_digest": self.config_digest,
-                }
-            ),
-            encoding="utf-8",
-        )
-        _fsync_tree(temporary)
-        backup = self.root / f"{name}.old"
-        shutil.rmtree(backup, ignore_errors=True)
-        if target.exists():
-            target.replace(backup)
-        temporary.replace(target)
-        shutil.rmtree(backup, ignore_errors=True)
-        latest_tmp = self.root / "LATEST.tmp"
-        latest_tmp.write_text(name, encoding="utf-8")
-        latest_tmp.replace(self.root / "LATEST")
-        return target
+
+    def _retention_markers(self) -> Iterator[dict | None]:
+        for path in self.committed():
+            try:
+                marker, _ = self._metadata(path)
+            except (OSError, ValueError, KeyError):
+                yield None
+            else:
+                # Legacy markers do not identify their active pack. Don't
+                # deserialize training.pt to guess; block GC until they rotate out.
+                yield marker if marker.get("format_version") == _FORMAT_VERSION else None
 
     def referenced_pack_ids(self) -> set[str]:
-        result: set[str] = set()
-        for path in self.committed():
-            if not self._valid(path):
-                continue
-            payload = torch.load(
-                path / "training.pt",
-                map_location="cpu",
-                weights_only=False,
-            )
-            pack_id = payload["cursor"].get("pack_id")
-            if pack_id is not None:
-                result.add(pack_id)
-        return result
+        """Known active packs; apply the oldest_retained_step cutoff as well."""
+        return {
+            marker["pack_id"]
+            for marker in self._retention_markers()
+            if marker is not None and marker["pack_id"] is not None
+        }
 
     def oldest_retained_step(self) -> int:
-        checkpoints = [
-            path for path in self.committed() if self._valid(path)
-        ]
-        if not checkpoints:
-            return 0
-        return int(checkpoints[0].name.split("_")[1])
+        """Safe reclamation cutoff, or -1 if any retained cursor is unknown."""
+        return min(
+            (marker["step"] if marker is not None else -1 for marker in self._retention_markers()),
+            default=0,
+        )
 
     def load(
         self,

@@ -11,3 +11,4 @@ services:
       TRAIN_CONFIG: config/train.yaml
     volumes:
       - ./workspace:/app/workspace
+      - ./outputs:/app/outputs

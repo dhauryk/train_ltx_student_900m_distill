@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 from dataclasses import dataclass
@@ -201,9 +200,20 @@ def download_next_shard(
     headers = {"Authorization": f"Bearer {_token()}"} if _token() else {}
     with requests.get(url, headers=headers, stream=True, timeout=120) as response:
         response.raise_for_status()
+        limit = config.project.raw_staging_gb * 1024**3
+        expected = int(response.headers.get("Content-Length") or 0)
+        if expected > limit:
+            raise RuntimeError(f"{shard.shard_id} exceeds the configured raw staging budget")
+        ensure_disk_budget(config, expected)
+        written = 0
         with partial.open("wb") as handle:
             for chunk in response.iter_content(8 * 1024 * 1024):
                 if chunk:
+                    written += len(chunk)
+                    if written > limit:
+                        raise RuntimeError(f"{shard.shard_id} exceeds the configured raw staging budget")
+                    if written > expected:
+                        ensure_disk_budget(config, len(chunk))
                     handle.write(chunk)
     local_hash = _sha256(partial)
     if shard.sha256 is not None and local_hash != shard.sha256:
@@ -220,11 +230,12 @@ def download_next_shard(
     return shard, target
 
 
-def ensure_disk_budget(config: TrainConfig) -> None:
-    usage = shutil.disk_usage(config.root)
+def ensure_disk_budget(config: TrainConfig, required_bytes: int = 0) -> None:
+    # Docker's /app/workspace may not be on the filesystem of /app.
+    usage = shutil.disk_usage(config.project.workspace)
     reserve = config.project.reserve_gb * 1024**3
-    if usage.free < reserve:
+    if usage.free - required_bytes < reserve:
         raise RuntimeError(
-            f"Only {usage.free / 1024**3:.1f} GiB free; "
+            f"Only {usage.free / 1024**3:.1f} GiB free on the workspace volume; "
             f"{config.project.reserve_gb} GiB reserve is required"
         )

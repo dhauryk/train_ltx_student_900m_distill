@@ -83,6 +83,13 @@ class OptimizationConfig:
     validate_every: int
     log_every: int
     num_workers: int
+    rollout_probability: float = 0.25
+    rollout_ramp_updates: int = 2000
+    rollout_window: int = 3
+    student_prefix_probability: float = 0.5
+    rollout_cfg: tuple[float, float] = (1.0, 3.0)
+    trajectory_weight: float = 1.0
+    temporal_weight: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -118,13 +125,20 @@ class TrainConfig:
     generation: GenerationConfig
 
     def digest(self) -> str:
-        payload = asdict(self)
-        payload["root"] = str(payload["root"])
-        payload["project"]["workspace"] = str(payload["project"]["workspace"])
-        payload["student"]["initialization_path"] = str(
-            payload["student"]["initialization_path"]
-        )
-        payload["generation"]["image"] = str(payload["generation"]["image"])
+        # A bind mount (/app vs ~/...) or different preview image is not a new
+        # training run. Conditioning format, objective and training options are.
+        student = asdict(self.student)
+        student.pop("initialization_path")
+        payload = {
+            "schema": "standalone-i2v-trajectory-v2",
+            "seed": self.project.seed,
+            "teacher": asdict(self.teacher),
+            "student": student,
+            "data": asdict(self.data),
+            "training": asdict(self.training),
+            "validation": asdict(self.validation),
+            "cfg_negative_prompt": self.generation.negative_prompt,
+        }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -157,7 +171,7 @@ def load_config(path: str | Path) -> TrainConfig:
         target_fps=int(data_raw["target_fps"]),
         buckets=tuple(Bucket(*values) for values in data_raw["buckets"]),
     )
-    return TrainConfig(
+    config = TrainConfig(
         root=root,
         project=ProjectConfig(**project_raw),
         teacher=TeacherConfig(**raw["teacher"]),
@@ -167,3 +181,12 @@ def load_config(path: str | Path) -> TrainConfig:
         validation=ValidationConfig(**raw["validation"]),
         generation=GenerationConfig(**generation_raw),
     )
+    training = config.training
+    if not 1 <= training.rollout_window <= config.validation.inference_steps:
+        raise ValueError("rollout_window must fit the denoising schedule")
+    if not 0 <= training.rollout_probability <= 1 or not 0 <= training.student_prefix_probability <= 1:
+        raise ValueError("rollout probabilities must be in [0, 1]")
+    lo, hi = training.rollout_cfg
+    if not 1 <= lo <= hi:
+        raise ValueError("rollout_cfg must be [min, max], with min >= 1")
+    return config
