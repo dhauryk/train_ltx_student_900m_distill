@@ -143,45 +143,6 @@ both objectives and measure peak memory on your GPU **without an optimizer
 step** using `poetry run python train.py --smoke-test`. It also renders one
 paired endpoint preview, so you have an initialization baseline before training.
 
-## Чистый старт после старого обучения v5
-
-Новый код не продолжает старый прогон: изменились данные I2V, инициализация
-RoPE, objective и критерий `best`. Сначала остановите старый процесс обучения;
-если он в Docker, из `v5/` выполните `docker compose stop train`. Иначе
-entrypoint может заново создать файлы во время очистки. Программа не удаляет
-старый прогон за вас.
-
-До удаления, если хотите проверить старый результат, запустите **новым**
-`generate.py` два раза: `--weights best --output outputs/old-best.mp4` и
-`--weights teacher --output outputs/teacher.mp4`, не меняя seed/prompt/CFG.
-Для старого best шаг может быть неизвестен; источник всё равно будет записан.
-В Docker перед этой проверкой пересоберите образ (`docker compose build train`)
-и запускайте `generate.py` через `docker compose run --rm --no-deps --entrypoint
-python train generate.py ...`, не поднимая старое обучение.
-
-Для старта с нуля удалите **только состояние прогона** (Linux/WSL, находясь в
-`v5/`, `workspace/` — каталог из штатного конфига):
-
-```bash
-rm -rf -- workspace/checkpoints workspace/best workspace/best.tmp workspace/best.previous \
-  workspace/initial_student workspace/initial_student.tmp workspace/initial_student.old \
-  workspace/packs workspace/raw
-rm -f -- workspace/calibration.safetensors workspace/empty_prompt.pt workspace/empty_prompt.pt.partial \
-  workspace/validation.pt workspace/validation.pt.partial \
-  workspace/state.sqlite workspace/state.sqlite-wal workspace/state.sqlite-shm workspace/state.sqlite-journal \
-  workspace/TRAINING_COMPLETE workspace/TRAINING_COMPLETE.tmp
-```
-
-`workspace/train.log`, `workspace/logs/` и `workspace/previews/` можно перенести
-или удалить отдельно, чтобы не смешивать метрики двух прогонов. `outputs/` и
-старые MP4 можно оставить для сравнения. **Сохраните `workspace/cache/`,
-HF-токен, `.env`, окружение и исходный JPG**: повторно загружать модель и T5
-не нужно. Не удаляйте `workspace/` целиком. Старые `v1`–`v4` не участвуют.
-
-Далее либо `poetry run python train.py --config config/train.yaml`, либо
-`docker compose up --build -d train`. Для проверки установки в Docker перед
-долгим запуском: `docker compose build train`, затем
-`docker compose run --rm --no-deps --entrypoint python train train.py --smoke-test`.
 
 ## Resume semantics
 
