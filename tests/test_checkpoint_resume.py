@@ -1,3 +1,4 @@
+import copy
 import json
 import shutil
 from pathlib import Path
@@ -8,6 +9,8 @@ import torch.nn as nn
 
 import ltx09b.checkpoint as checkpoint
 from ltx09b.checkpoint import CheckpointManager, TrainingCursor
+from ltx09b.config import load_config
+from ltx09b.trainer import DistillationTrainer
 
 
 class TinyModel(nn.Module):
@@ -107,6 +110,52 @@ def test_fault_injection_matches_uninterrupted_run(tmp_path):
         resumed[0].parameters(),
     ):
         assert torch.equal(expected, actual)
+
+
+def test_ema_tracks_optimizer_updates_and_resumes_exactly(tmp_path):
+    config = load_config(Path(__file__).resolve().parents[1] / "config/train.yaml")
+    manager = CheckpointManager(tmp_path, config.digest())
+
+    def make(seed):
+        trainer = DistillationTrainer.__new__(DistillationTrainer)
+        trainer.config = config
+        trainer.cursor = TrainingCursor()
+        trainer.student, trainer.optimizer, trainer.scheduler, trainer.scaler = components(seed)
+        trainer.ema = copy.deepcopy(trainer.student).eval().requires_grad_(False)
+        return trainer
+
+    def advance(trainer):
+        trainer.student(torch.ones(1, 3)).square().mean().backward()
+        trainer._optimizer_step(1)
+
+    live = make(23)
+    advance(live)
+    assert torch.equal(live.student.linear.weight, live.ema.linear.weight)
+    advance(live)
+    assert not torch.equal(live.student.linear.weight, live.ema.linear.weight)
+    manager.save(
+        live.student, live.optimizer, live.scheduler, live.scaler, live.cursor, {}, ema=live.ema,
+    )
+    resumed = make(1)
+    loaded = manager.load(
+        resumed.student, resumed.optimizer, resumed.scheduler, resumed.scaler,
+        torch.device("cpu"), ema=resumed.ema,
+    )
+    resumed.cursor = loaded.cursor
+    for _ in range(4):
+        advance(live)
+        advance(resumed)
+        for expected, actual in zip(live.ema.parameters(), resumed.ema.parameters(), strict=True):
+            assert actual.grad is None and not actual.requires_grad
+            assert torch.equal(expected, actual)
+
+
+def test_enabled_ema_cannot_silently_restart_from_missing_average(tmp_path):
+    parts = components(3)
+    manager = CheckpointManager(tmp_path, "config")
+    save_at(manager, parts, 2)
+    with pytest.raises(RuntimeError, match="missing EMA"):
+        manager.load(*parts, torch.device("cpu"), ema=copy.deepcopy(parts[0]))
 
 
 def test_same_step_checkpoint_can_be_replaced(tmp_path):

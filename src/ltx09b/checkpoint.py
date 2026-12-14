@@ -204,6 +204,8 @@ class CheckpointManager:
         scaler: torch.amp.GradScaler,
         cursor: TrainingCursor,
         dataset_state: dict,
+        *,
+        ema: torch.nn.Module | None = None,
     ) -> Path:
         if self.read_only:
             raise PermissionError("Cannot save with a read-only checkpoint manager")
@@ -221,7 +223,7 @@ class CheckpointManager:
         temporary.mkdir()
         try:
             self._write_generation(
-                temporary, student, optimizer, scheduler, scaler, cursor_state, dataset_state
+                temporary, student, optimizer, scheduler, scaler, cursor_state, dataset_state, ema
             )
             replacing = target.exists()
             if replacing:
@@ -263,6 +265,7 @@ class CheckpointManager:
         scaler: torch.amp.GradScaler,
         cursor: dict,
         dataset_state: dict,
+        ema: torch.nn.Module | None,
     ) -> None:
         student.save_pretrained(
             temporary / "student",
@@ -282,6 +285,10 @@ class CheckpointManager:
             "cuda_rng": torch.cuda.get_rng_state_all(),
             "versions": versions,
         }
+        if ema is not None:
+            # The FP32 average belongs to the same optimizer boundary and
+            # integrity manifest as the live student, never to a separate run.
+            payload["ema"] = ema.state_dict()
         torch.save(payload, temporary / "training.pt")
         files = _data_files(temporary)
         if "training.pt" not in files or not any(name.startswith("student/") for name in files):
@@ -337,6 +344,8 @@ class CheckpointManager:
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         scaler: torch.amp.GradScaler,
         device: torch.device,
+        *,
+        ema: torch.nn.Module | None = None,
     ) -> LoadedCheckpoint | None:
         path = self.latest()
         if path is None:
@@ -347,6 +356,7 @@ class CheckpointManager:
             local_files_only=True,
         )
         student.load_state_dict(restored.state_dict())
+        del restored
         payload = torch.load(
             path / "training.pt",
             map_location="cpu",
@@ -354,6 +364,10 @@ class CheckpointManager:
         )
         if payload["config_digest"] != self.config_digest:
             raise RuntimeError("Checkpoint config does not match this run")
+        if ema is not None:
+            if "ema" not in payload:
+                raise RuntimeError("Checkpoint is missing EMA weights for this run")
+            ema.load_state_dict(payload.pop("ema"))
         optimizer.load_state_dict(payload["optimizer"])
         for state in optimizer.state.values():
             for key, value in state.items():

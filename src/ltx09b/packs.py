@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import os
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from diffusers import LTXImageToVideoPipeline
 
 
-DATA_VERSION = 2
+DATA_VERSION = 3
 # Do not fill the disk preparing a pathological holdout (e.g. all clips too short).
 MAX_VALIDATION_SHARDS = 32
 
@@ -67,6 +67,11 @@ def stable_integer(value: str) -> int:
     return int.from_bytes(hashlib.sha256(value.encode("utf-8")).digest()[:8], "big")
 
 
+def _held_out(config: TrainConfig, item: SourceItem) -> bool:
+    # Split before cropping: every scene of one source video stays on the same side.
+    return stable_integer(item.split_group or item.sample_id) % 100 < config.validation.holdout_percent
+
+
 def tensor_bytes(value: torch.Tensor) -> int:
     return value.numel() * value.element_size()
 
@@ -74,6 +79,7 @@ def tensor_bytes(value: torch.Tensor) -> int:
 @dataclass
 class DerivedRecord:
     sample_id: str
+    split_group: str
     source: str
     caption: str
     split: str
@@ -235,10 +241,10 @@ class LatentEncoder:
             if mode == "i2v" else None
         )
         prompt_embeds, prompt_mask = self.encode_caption(item.caption)
-        group = item.split_group or item.sample_id
         return DerivedRecord(
             sample_id=item.sample_id, source=item.source, caption=item.caption,
-            split="validation" if stable_integer(group) % 100 == 0 else "train",
+            split_group=item.split_group or item.sample_id,
+            split="validation" if _held_out(self.config, item) else "train",
             mode=mode, height=video.shape[2], width=video.shape[3], frames=video.shape[0],
             latents=latents, prompt_embeds=prompt_embeds, prompt_mask=prompt_mask,
             attribution=item.attribution, image_latent=image_latent,
@@ -321,10 +327,16 @@ def decode_training_view(config: TrainConfig, item: SourceItem, mode: str) -> to
     fps = config.data.target_fps
     max_span = 0.0 if mode == "image" else max((b.frames - 1) / fps for b in config.data.buckets)
     window = probe_video(item.video_path, item.start_seconds, item.end_seconds, max_span)
-    bucket = choose_bucket(
-        config, item.sample_id, window.last - window.start, window.aspect_ratio,
-        image=mode == "image",
-    )
+    serving_view = stable_integer(item.sample_id + ":serving") / 2**64
+    if mode == "i2v" and (
+        _held_out(config, item) or serving_view < config.data.generation_bucket_probability
+    ):
+        bucket = config.generation.bucket
+    else:
+        bucket = choose_bucket(
+            config, item.sample_id, window.last - window.start, window.aspect_ratio,
+            image=mode == "image",
+        )
     return decode_clip(
         item.video_path, bucket, fps, item.sample_id,
         item.start_seconds, item.end_seconds, window=window,
@@ -352,8 +364,10 @@ def encode_source_shard(
     rejection_path.parent.mkdir(parents=True, exist_ok=True)
 
     for item in iter_source_items(shard, raw_path, temp_dir):
-        mode = choose_mode(config, item.sample_id)
+        mode = "i2v" if _held_out(config, item) else choose_mode(config, item.sample_id)
         try:
+            if mode == "i2v" and not item.caption.strip():
+                raise InvalidClip("Image-to-video requires a nonempty caption")
             video = decode_training_view(config, item, mode)
         except MEDIA_ERRORS as error:
             with rejection_path.open("a", encoding="utf-8") as handle:
@@ -394,54 +408,41 @@ def ready_pack_bytes(state: StateDB) -> int:
     return sum(row["bytes"] for row in state.ready_packs())
 
 
-def _validation_videos(
-    candidates: Iterator[dict], count: int, modes: set[str], seed: int,
-) -> list[dict]:
-    # Keep only `count` small-ranked candidates per (mode, source), not all
-    # validation tensors from the ready ring. Ranking is independent of pack order.
-    pools: dict[tuple[str, str], list[tuple[tuple[int, str], dict]]] = {}
+def _selection_record(config: TrainConfig, record: dict) -> bool:
+    target = config.generation.bucket
+    return (
+        record["split"] == "validation" and record["mode"] == "i2v"
+        and bool(record["caption"].strip()) and record.get("image_latent") is not None
+        and (record["height"], record["width"], record["frames"])
+        == (target.height, target.width, target.frames)
+    )
+
+
+def _validation_videos(config: TrainConfig, candidates: Iterator[dict]) -> list[dict]:
+    """Stable, source-balanced I2V set, at most one scene per original video."""
+    count = config.validation.samples
+    pools = defaultdict(dict)
     for record in candidates:
-        mode = record["mode"]
-        if record["split"] != "validation" or mode not in modes or record["frames"] <= 1:
+        if not _selection_record(config, record):
             continue
         sample_id = record["sample_id"]
-        rank = stable_integer(f"{seed}:validation:{sample_id}"), sample_id
-        pool = pools.setdefault((mode, record["source"]), [])
-        if len(pool) == count and rank >= pool[-1][0]:
-            continue
-        if any(previous == rank for previous, _ in pool):
-            continue
-        pool.append((rank, record))
-        pool.sort(key=lambda entry: entry[0])
-        del pool[count:]
+        rank = stable_integer(f"{config.project.seed}:validation:{sample_id}"), sample_id
+        pool = pools[record["source"]]
+        group = record["split_group"]
+        if group not in pool or rank < pool[group][0]:
+            pool[group] = rank, record
+        # Bound live tensor storage even when scanning a large ready ring.
+        if len(pool) > count:
+            del pool[max(pool, key=lambda key: pool[key][0])]
 
-    selected = []
-    by_mode, by_source = Counter(), Counter()
-
-    def take(cell):
-        _, record = pools[cell].pop(0)
-        if not pools[cell]:
-            del pools[cell]
-        selected.append(record)
-        by_mode[cell[0]] += 1
-        by_source[cell[1]] += 1
-
-    images = [cell for cell in pools if cell[0] == "i2v"]
-    text = [cell for cell in pools if cell[0] == "t2v"]
-    if count >= 2 and images and text:
-        # The endpoint evaluator takes the prefix. Prefer a cross-source pair
-        # even when one mode's best-ranked record alone would preclude that.
-        pair = min(
-            ((i, t) for i in images for t in text),
-            key=lambda p: (p[0][1] == p[1][1], pools[p[0]][0][0], pools[p[1]][0][0]),
-        )
-        for cell in pair:
-            take(cell)
-    elif count == 1 and images:
-        take(min(images, key=lambda cell: pools[cell][0][0]))
-    while pools and len(selected) < count:
-        take(min(pools, key=lambda c: (by_mode[c[0]], by_source[c[1]], pools[c][0][0])))
-    return selected
+    # Interleave the first, second, ... best-ranked group from each source.
+    ranked = [
+        (index, rank, record)
+        for pool in pools.values()
+        for index, (rank, record) in enumerate(sorted(pool.values(), key=lambda value: value[0]))
+    ]
+    ranked.sort(key=lambda item: item[:2])
+    return [record for _, _, record in ranked[:count]]
 
 
 def ensure_validation_pack(
@@ -450,25 +451,16 @@ def ensure_validation_pack(
 ) -> list[dict]:
     path = config.project.workspace / "validation.pt"
     count = config.validation.samples
-    image, t2v, i2v = _conditioning_weights(config)
-    modes = {m for m, w in (("t2v", t2v), ("i2v", i2v)) if w > 0}
-    if count < 1 or image == 1 or not any(b.frames > 1 for b in config.data.buckets):
-        raise ValueError("Fixed video validation needs a positive sample count and video views")
     if path.exists():
         records = load_pack(path)
-        if len(records) != count:
-            raise ValueError(f"{path} has a different fixed validation size")
-        if any(
-            r["split"] != "validation" or r["mode"] not in modes or r["frames"] <= 1
-            for r in records
-        ) or (count >= 2 and {r["mode"] for r in records[:2]} != modes):
-            raise ValueError(f"{path} does not match the configured video validation modes")
+        if (len(records) != count or len({r["split_group"] for r in records}) != count
+                or not all(_selection_record(config, r) for r in records)):
+            raise ValueError(f"{path} does not match the fixed I2V validation set")
         return records
     packs = state.ready_packs()
     candidates = (r for p in packs for _, r in iter_pack_records(Path(p["path"])))
-    records = _validation_videos(candidates, count, modes, config.project.seed)
-    found_modes = {r["mode"] for r in records}
-    if len(records) < count or (count >= 2 and found_modes != modes):
+    records = _validation_videos(config, candidates)
+    if len(records) < count:
         shard_count = len({(p["source"], p["shard_id"]) for p in packs})
         if (
             shard_count >= MAX_VALIDATION_SHARDS
@@ -477,8 +469,8 @@ def ensure_validation_pack(
         ):
             raise RuntimeError(
                 f"Cannot build fixed validation within the available shards/pack budget: "
-                f"{len(records)}/{count} videos, found {sorted(found_modes)}, "
-                f"configured modes {sorted(modes)}. Check the mix, buckets and validation size."
+                f"{len(records)}/{count} independent I2V clips for {config.generation.bucket}. "
+                "Check captions, holdout_percent and validation size."
             )
         return []
     _publish_artifact(path, {"version": DATA_VERSION, "records": records}, config)

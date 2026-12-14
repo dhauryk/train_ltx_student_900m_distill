@@ -50,6 +50,7 @@ class WeightChoice:
     step: int | None
     config_digest: str | None
     matches_run_config: bool | None
+    variant: str | None = None
 
 
 def _read_only_checkpoints(root: Path, digest: str) -> CheckpointManager:
@@ -122,7 +123,8 @@ def _choice(directory: Path, source: str, expected: str, requested: str) -> Weig
             raise ValueError("checkpoint has no verifiable config digest")
         if not _read_only_checkpoints(directory.parent, digest)._valid(directory):
             raise ValueError("checkpoint integrity check failed")
-    return WeightChoice(source, str(model_dir.resolve()), step, digest, matches)
+    variant = "online" if source == "latest" else metadata.get("variant")
+    return WeightChoice(source, str(model_dir.resolve()), step, digest, matches, variant)
 
 
 def resolve_weights(
@@ -252,7 +254,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     seed, sampling = sampling_args(config, args)
     choice, student = resolve_weights(config, args.weights)
     print(
-        f"weights={choice.source} (requested {args.weights})  "
+        f"weights={choice.source} (requested {args.weights})  variant={choice.variant or 'n/a'}  "
         f"step={choice.step if choice.step is not None else 'unknown'}  path={choice.path}\n"
         f"weights_config={choice.config_digest or 'unknown'}  run_config={config.digest()}"
         + ("  [MISMATCH: explicit diagnostic]" if choice.matches_run_config is False else "")

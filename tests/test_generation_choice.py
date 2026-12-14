@@ -65,11 +65,13 @@ def checkpoint(config, step, digest=None, *, legacy=False):
 
 
 def test_auto_prefers_matching_best_even_when_latest_is_newer(preview, config):
-    path = best(config, config_digest=config.digest(), step=10)
+    path = best(config, config_digest=config.digest(), step=10, variant="ema")
     checkpoint(config, 19)
     choice, model = preview.resolve_weights(config, "auto", load_student=Path)
     assert model == path and choice.path == str(path)
     assert (choice.source, choice.step, choice.matches_run_config) == ("best", 10, True)
+    assert choice.variant == "ema"
+    assert preview.resolve_weights(config, "latest", load_student=Path)[0].variant == "online"
 
 
 def test_fallback_is_the_newest_intact_checkpoint_and_never_recovers_transactions(
@@ -271,6 +273,7 @@ def test_pinned_teacher_and_restored_student_share_effective_settings_and_manife
         "step": None,
         "config_digest": "legacy",
         "matches_run_config": False,
+        "variant": None,
     }
     assert trained["transformer_config"]["_ltx09b_rope"]["selected_heads"] == [1, 3]
     log = capsys.readouterr().out

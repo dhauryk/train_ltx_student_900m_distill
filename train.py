@@ -235,7 +235,7 @@ def bind_run(config: TrainConfig, state: StateDB) -> None:
             state.set_metadata("training_digest", digest)
             return
     if existing != digest:
-        raise RuntimeError("Incompatible training state. Keep workspace/cache; see 'Чистый старт' in README.md.")
+        raise RuntimeError("Incompatible training state. Use a fresh workspace; see 'Fresh start' in README.md.")
 
 
 def main() -> None:
@@ -245,6 +245,10 @@ def main() -> None:
     config.project.workspace.mkdir(parents=True, exist_ok=True)
     state = StateDB(config.project.workspace / "state.sqlite")
     bind_run(config, state)
+    initialized = (config.student.initialization_path / "COMMITTED").exists()
+    if initialized and not (config.project.workspace / "validation.pt").is_file():
+        state.close()
+        raise RuntimeError("Missing fixed validation.pt; cannot rank checkpoints on a different holdout.")
     state.recover()
     state.relocate_packs(config.project.workspace / "packs")
     clean_interrupted_raw(config)
@@ -255,17 +259,12 @@ def main() -> None:
     ):
         register_source_catalog(config, state)
     pipe = load_pipe(config)
-    initialized = (
-        config.student.initialization_path / "COMMITTED"
-    ).exists()
 
     if not initialized or args.prepare_only:
-        prepare_until(
-            config,
-            state,
-            pipe,
-            config.student.calibration_samples,
-        )
+        # Held-out records must not count toward the pruning calibration budget.
+        required = config.student.calibration_samples
+        while (available := sum(1 for _ in iter_calibration_records(state, required))) < required:
+            prepare_until(config, state, pipe, ready_record_count(state) + required - available)
         while not ensure_validation_pack(config, state):
             prepare_until(
                 config,
@@ -280,20 +279,6 @@ def main() -> None:
     if args.calibrate_only:
         state.close()
         return
-
-    if not (config.project.workspace / "validation.pt").exists():
-        while not ensure_validation_pack(config, state):
-            pipe.text_encoder.to("cuda")
-            pipe.vae.to("cuda")
-            encode_source_shard(
-                config,
-                state,
-                pipe,
-                torch.device("cuda"),
-                torch.bfloat16,
-            )
-            pipe.text_encoder.to("cpu")
-            pipe.vae.to("cpu")
 
     student = LTXVideoTransformer3DModel.from_pretrained(
         config.student.initialization_path,

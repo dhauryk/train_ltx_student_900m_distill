@@ -1,7 +1,9 @@
-# LTX General Video 0.9B
+# LTX Image + Prompt to Video 0.9B
 
 Research project for capacity-distilling the LTX 2B denoising transformer into a
-general-video student with approximately 0.93B parameters.
+student with approximately 0.93B parameters. The target is **an input image and
+a text prompt → a two-second, 512×512 video**. The default training mix is 100%
+image-to-video (I2V). Only I2V generations can determine the best weights.
 
 The project does **not** train a useful video model from random weights. It
 structurally initializes a `24×1536` transformer from the official `28×2048`
@@ -69,11 +71,9 @@ The full datasets are never downloaded.
 
 1. Download one source shard into `workspace/raw/*.partial`.
 2. Verify its revision and SHA-256 when provided.
-3. Decode deterministic clips and create latent/text packs. Video buckets
-   must fit the actual source duration and aspect; EOF is not padded into fake
-   motion. Each I2V record also contains the separately encoded first RGB frame,
-   using the same single-image VAE path as generation. T2V and still-image
-   records have no first-frame clamp.
+3. Decode deterministic clips and create latent/text packs. Skip I2V records
+   without a caption. Encode the first RGB frame separately using the same
+   single-image VAE path as generation. Never pad EOF into fake motion.
 4. Atomically publish all packs from the shard in SQLite.
 5. Delete the raw shard.
 6. Train packs in deterministic order.
@@ -83,12 +83,23 @@ The full datasets are never downloaded.
 Target allocation under the 120 GB limit:
 
 - about 29 GB model cache (teacher, T5, VAE)
-- 26–28 GB for two rolling full checkpoints
-- up to 40 GB derived-pack ring
+- about 28 GiB for two rolling checkpoints including FP32 EMA
+- up to 32 GiB for the derived-pack ring
+- about 3.5 GiB for the initial student and 1.75 GiB for the BF16 best export
 - up to 5 GB raw staging
 - at least 10 GB free-space reserve
 
 Do not place another Hugging Face cache on this disk outside `workspace/cache`.
+
+## Fresh start
+
+This training recipe uses a new data format, objective and ranking criterion.
+Stop the old process or container **before** replacing its workspace. Start
+with an empty `v5/workspace/` (optionally retain only `workspace/cache/`).
+Do not transfer old packs, validation data, `state.sqlite`, `best`, checkpoints
+or `TRAINING_COMPLETE` into the new run. Make sure FineVideo access is still
+available. Rebuild the image if using Docker. Subsequent restarts with the same
+configuration resume normally.
 
 ## Training
 
@@ -114,35 +125,62 @@ The first normal run:
 4. runs the repair phase;
 5. continues the main phase to `max_updates`.
 
-Real clips still teach flow matching and single-step teacher predictions. From
-the start, a growing share of **video** microbatches (up to 25% over the first
-2,000 updates) also trains on the 25-step inference schedule. The teacher follows
-its own trajectory from the same noise and caption as the student. A three-step
-student window starts after either a teacher or student prefix. Its losses match
-the teacher's local velocity on the student's input, the end of the window, and
-changes between video frames. One quarter of window draws explicitly ends at
-the final clean latent. Only the window retains activations for backward. This
-costs extra forwards, but does not cache trajectories on disk. Images keep the
-ordinary one-step objective. CFG uses the configured negative prompt.
+The first image is a fixed condition and excluded from prediction losses.
+`data.generation_bucket_probability: 0.50` directs half the training draws to
+the serving crop (512×512, 49 frames, 25 FPS); the rest use aspect-aware
+49/97-frame buckets. The ordinary objective uses real-video flow matching
+and one-step distillation, with 5% prompt dropout.
 
-The first full validation is at update 250, then every 1,000 updates and at
-completion (defaults). It uses the same held-out videos, noise, prompts and CFG
-2 as the default preview; teacher endpoints are reused in RAM. Inspect:
+Over 2,000 updates the rollout share ramps up to 25% of video microbatches.
+Of the three-step windows, 25% start at pure noise with the deployment CFG,
+25% reach the clean endpoint, and 50% start in the interior. Prefixes are
+detached. The teacher follows its own trajectory from the same noise, image
+and caption. Within the window it also predicts on the student's exact inputs:
 
-- `workspace/previews/i2v-latest.jpg` and `t2v-latest.jpg`: teacher above,
-  student below; early, middle and final decoded frames.
-- `workspace/logs/validation.jsonl`: step, per-mode endpoint LPIPS, MSE and
-  motion error. The best export uses these full-generation distances, averaged
-  equally across available video modes. Single-step KD is diagnostic only.
-  These scores aren't directly comparable to the old two-clip evaluation.
+- `rollout_kd`: guided velocity error.
+- `cfg_delta`: error in the difference between positive and negative prompt
+  predictions before CFG scaling. `first_cfg_delta` reports this term for
+  start windows only; it is not added to the loss twice.
+- `path` and `temporal`: endpoint and inter-frame errors normalized by the
+  actual noise span of the window, including the small initial steps.
 
-Edit `config/train.yaml` before creating a workspace. Changes to training or
-data settings require a new run; moving the same workspace to another mount or
-changing the preview image does not. After initialization, you can exercise
-both objectives and measure peak memory on your GPU **without an optimizer
-step** using `poetry run python train.py --smoke-test`. It also renders one
-paired endpoint preview, so you have an initialization baseline before training.
+## Choosing the best I2V weights
 
+Three percent of original video groups are held out before calibration and
+training. `workspace/validation.pt` fixes 32 captioned I2V clips from distinct
+groups, balanced across sources as available, **all in the generation bucket**.
+Keep this file for the entire run. A missing holdout is not silently replaced.
+
+At update 250, then every 1,000 updates and at completion, compare the live
+student (`online`) and its exponential moving average (`ema`, decay 0.995
+after warmup). Each candidate runs in BF16 with two fixed noise draws per
+image, the same negative prompt, 25 inference steps and CFG 2. Teacher
+references are cached in CPU RAM per image and seed. The first validation
+after each launch is therefore slower. Set `training.ema_decay: 0` **before**
+a fresh run to disable EMA and save about 3.5 GiB of training VRAM.
+
+Average the following score over the 64 generations per candidate (lower is better):
+`validation_loss = endpoint_lpips + 0.25 * endpoint_mse + 0.10 * endpoint_motion_error`.
+LPIPS compares six generated frames (indices 8, 16, 24, 32, 40, 48 by default).
+Latent MSE excludes the copied first frame; motion error compares changes
+between adjacent latent frames. These are teacher-similarity metrics, not a
+guarantee of human preference. `kd` and `task` describe the online model only
+and never decide the winner.
+
+- `workspace/logs/validation.jsonl`: `online_validation_loss`, `ema_validation_loss`,
+  `variant` (winner at this step), `new_best`, `best_step`, `best_validation_loss`.
+- `workspace/previews/i2v-{online,ema}-latest.jpg` and `i2v-latest.jpg`:
+  each candidate and the current winner, with teacher above and student below.
+- `workspace/best/`: the actual winning BF16 transformer, `metrics.json`,
+  `COMMITTED` with its step and variant, and `preview.jpg`. Replaced only
+  on a new all-time low, independently of the two rolling training checkpoints.
+
+Configure `config/train.yaml` before creating a workspace. Training, data,
+validation, generation geometry and the CFG negative prompt are part of the
+run signature. Changing the example input, positive prompt or generation seed
+does not invalidate a run. `poetry run python train.py --smoke-test` exercises
+both backward paths and writes `workspace/previews/i2v-smoke.jpg` without an
+optimizer update or a best-weight export.
 
 ## Resume semantics
 
@@ -158,9 +196,9 @@ newest valid one. Checkpoints are written only after an optimizer boundary.
 A crash can repeat updates after the previous checkpoint, but cannot skip
 records already included in a committed checkpoint.
 
-The checkpoint contains model, optimizer, scheduler, scaler, update number,
-pack ID and record offset, Python/NumPy/CPU/CUDA RNG states, dataset revisions,
-and package versions.
+The checkpoint contains the online model, FP32 EMA when enabled, optimizer,
+scheduler, scaler, update number, pack ID and record offset, Python/NumPy/CPU/CUDA
+RNG states, dataset revisions, and package versions.
 
 ## Two-second image-to-video generation
 
@@ -175,9 +213,15 @@ prompt, seed, CFG, schedule and video hash.
 ```bash
 poetry run python generate.py \
   --config config/train.yaml \
+  --weights best \
   --image girl_project_crop_512x512.jpg \
+  --prompt "A woman smiles and turns her head while her hair moves in the wind." \
   --output outputs/girl_2s.mp4
 ```
+
+`--weights best` uses the winner of the I2V comparison, which may be EMA or
+online. `--weights latest` always uses the live weights from a resumable
+checkpoint. The log and video sidecar identify the variant actually used.
 
 LTX produces 49 native frames. The script repeats the last frame once and
 exports 50 frames at 25 FPS, producing exactly two seconds.
@@ -230,11 +274,12 @@ poetry run pytest
 poetry run ruff check .
 ```
 
-The offline CPU tests use small transformers and synthetic inputs. They cover
+The offline tests use small transformers and synthetic inputs. They cover
 pruning/RoPE save and reload, I2V input encoding, rollout gradients and masks,
-numerical agreement with the Diffusers I2V pipeline, both validation modes,
-checkpoint provenance and interrupted training. They do not measure video quality
-on the full model.
+numerical agreement with the Diffusers pipeline, CFG direction, I2V selection,
+checkpoint provenance and exact EMA resume. A small BF16 integration test
+runs when CUDA is available. These tests do not measure video quality on the
+full model.
 
 Before a long run, also perform:
 

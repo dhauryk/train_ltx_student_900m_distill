@@ -4,7 +4,7 @@ project:
   disk_limit_gb: 120
   reserve_gb: 10
   raw_staging_gb: 5
-  pack_ring_gb: 40
+  pack_ring_gb: 32  # Leave room for FP32 EMA in both rolling checkpoints.
 
 teacher:
   model_id: Lightricks/LTX-Video
@@ -24,14 +24,16 @@ data:
   openvid:
     repo_id: Dev-Jahn/OpenVid-1M-wds
     revision: main
-    weight: 0.65
+    weight: 0.72
   finevideo:
     repo_id: HuggingFaceFV/finevideo
     revision: main
-    weight: 0.25
-  image_view_weight: 0.10
-  t2v_probability: 0.50
-  i2v_probability: 0.50
+    weight: 0.28
+  image_view_weight: 0.0
+  t2v_probability: 0.0
+  i2v_probability: 1.0
+  # The rest use the closest aspect/length. Validation always uses the serving bucket.
+  generation_bucket_probability: 0.50
   pack_target_mb: 768
   shuffle_seed: 42
   # Match the T5 padding length used by the pinned image-to-video pipeline.
@@ -54,15 +56,20 @@ training:
   warmup_updates: 1000
   weight_decay: 0.01
   max_grad_norm: 1.0
+  ema_decay: 0.995
   task_loss_weight_repair: 0.10
   task_loss_weight_main: 0.30
-  caption_dropout: 0.10
+  caption_dropout: 0.05
   # On video microbatches only. Keep real-video flow and one-step KD as anchors.
   rollout_probability: 0.25
   rollout_ramp_updates: 2000
   rollout_window: 3
+  # Fractions of rollout windows. The remaining 50% cover the interior.
+  rollout_first_probability: 0.25
+  rollout_last_probability: 0.25
   student_prefix_probability: 0.50
   rollout_cfg: [1.0, 3.0]
+  cfg_delta_weight: 1.0
   trajectory_weight: 1.0
   temporal_weight: 0.15
   checkpoint_every: 250
@@ -71,7 +78,9 @@ training:
   num_workers: 0
 
 validation:
-  samples: 8
+  samples: 32
+  holdout_percent: 3
+  seeds_per_sample: 2
   guidance_scale: 2.0
   inference_steps: 25
 

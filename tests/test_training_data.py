@@ -11,6 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
+import yaml
 from diffusers import LTXImageToVideoPipeline
 from diffusers.video_processor import VideoProcessor
 from PIL import Image
@@ -38,8 +39,10 @@ def cfg(tmp_path):
             image_view_weight=0.1,
             t2v_probability=0.5,
             i2v_probability=0.5,
+            generation_bucket_probability=0.0,
         ),
         validation=replace(base.validation, samples=4),
+        generation=replace(base.generation, height=8, width=16, frames=5, fps=4),
     )
 
 
@@ -202,6 +205,45 @@ def test_bucket_uses_duration_and_nearby_aspects_without_losing_length_variety(c
     assert packs.choose_bucket(cfg, "short", 0.0, 2.0, image=True).frames == 1
 
 
+def test_i2v_holdout_always_uses_the_generation_bucket(cfg, tmp_path):
+    cfg = replace(cfg, generation=replace(cfg.generation, width=8))
+    path = make_video(tmp_path / "wide.mkv", 5)
+    train = next(item(path, str(i)) for i in range(2000) if not packs._held_out(cfg, item(path, str(i))))
+    val = next(item(path, str(i)) for i in range(2000) if packs._held_out(cfg, item(path, str(i))))
+    assert packs.decode_training_view(cfg, train, "i2v").shape == (5, 3, 8, 16)
+    assert packs.decode_training_view(cfg, val, "i2v").shape == (5, 3, 8, 8)
+    serving = replace(cfg, data=replace(cfg.data, generation_bucket_probability=1.0))
+    assert packs.decode_training_view(serving, train, "i2v").shape == (5, 3, 8, 8)
+
+
+def test_default_task_is_image_and_prompt():
+    config = load_config(Path(__file__).resolve().parents[1] / "config/train.yaml")
+    assert {packs.choose_mode(config, str(i)) for i in range(256)} == {"i2v"}
+    assert config.generation.bucket == Bucket(512, 512, 49)
+    assert config.validation.samples >= 32 and config.validation.seeds_per_sample >= 2
+
+
+@pytest.mark.parametrize(("section", "key", "value"), [
+    ("data", "i2v_probability", 0),
+    ("generation", "width", 320),
+    ("generation", "fps", 24),
+    ("validation", "guidance_scale", 3.0),
+    ("validation", "seeds_per_sample", 0),
+    ("validation", "holdout_percent", 100),
+    ("training", "rollout_first_probability", 0.9),
+    ("training", "ema_decay", 1.0),
+    ("training", "cfg_delta_weight", -0.1),
+])
+def test_rejects_invalid_i2v_config_before_loading_models(tmp_path, section, key, value):
+    source = Path(__file__).resolve().parents[1] / "config/train.yaml"
+    raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+    raw[section][key] = value
+    path = tmp_path / "invalid.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_config(path)
+
+
 def test_missing_duration_uses_real_timestamps_and_never_extends_eof(cfg, tmp_path):
     path = make_video(tmp_path / "missing-duration.mkv", 5)
     with av.open(str(path)) as container:
@@ -300,8 +342,12 @@ def test_finevideo_scenes_stay_in_same_split(cfg, tmp_path):
 def val_record(mode, source, tag, split="validation"):
     return {
         "sample_id": f"{source}:{tag}",
+        "split_group": f"{source}:{tag}",
         "source": source,
         "mode": mode,
+        "caption": "A walking dog.",
+        "image_latent": torch.ones(2, 1, 4, 8) if mode == "i2v" else None,
+        "height": 8, "width": 16,
         "frames": 1 if mode == "image" else 5,
         "split": split,
     }
@@ -321,11 +367,11 @@ def publish(state, source, name, records):
     state.commit_shard_packs(source, name, [descriptor], len(records))
 
 
-def test_fixed_validation_stratifies_endpoints_and_persists_after_reclamation(cfg, tmp_path):
+def test_i2v_validation_balances_sources_and_persists_after_reclamation(cfg, tmp_path):
     state = StateDB(tmp_path / "state.sqlite")
     openvid = [
         val_record("image", "openvid", "still"),
-        val_record("t2v", "openvid", "leak", "train"),
+        val_record("i2v", "openvid", "leak", "train"),
     ]
     openvid += [val_record("t2v", "openvid", f"text-{i}") for i in range(8)]
     openvid += [val_record("i2v", "openvid", f"image-{i}") for i in range(4)]
@@ -333,52 +379,50 @@ def test_fixed_validation_stratifies_endpoints_and_persists_after_reclamation(cf
     publish(state, "openvid", "first", openvid)
     publish(state, "finevideo", "second", finevideo)
     records = packs.ensure_validation_pack(cfg, state)
-    assert len(records) == 4 and [r["mode"] for r in records[:2]] == ["i2v", "t2v"]
-    assert {r["source"] for r in records[:2]} == {"finevideo", "openvid"}
-    assert all(r["split"] == "validation" and r["mode"] != "image" for r in records)
-    assert (
-        packs._validation_videos(
-            iter(reversed(openvid + finevideo)), 4, {"i2v", "t2v"}, cfg.project.seed
-        )
-        == records
-    )
+    assert len(records) == 4 and all(r["mode"] == "i2v" for r in records)
+    assert sum(r["source"] == "finevideo" for r in records) == 2
+    assert all(r["split"] == "validation" for r in records)
+    expected = [r["sample_id"] for r in records]
+    reversed_selection = packs._validation_videos(cfg, iter(reversed(openvid + finevideo)))
+    assert [r["sample_id"] for r in reversed_selection] == expected
     for row in state.ready_packs():
         Path(row["path"]).unlink()
         state.set_pack_status(row["pack_id"], "deleted")
     state.close()
     reopened = StateDB(tmp_path / "state.sqlite")
-    assert packs.ensure_validation_pack(cfg, reopened) == records
+    assert [r["sample_id"] for r in packs.ensure_validation_pack(cfg, reopened)] == expected
+    with pytest.raises(ValueError, match="fixed I2V"):
+        packs.ensure_validation_pack(replace(cfg, generation=replace(cfg.generation, width=8)), reopened)
     reopened.close()
 
 
-def test_missing_validation_modes_wait_only_within_budget_or_allow_explicit_single_mode(
-    cfg, tmp_path, monkeypatch
-):
+def test_missing_i2v_waits_within_budget_and_never_substitutes_text(cfg, tmp_path, monkeypatch):
     state = StateDB(tmp_path / "state.sqlite")
     publish(state, "openvid", "one", [val_record("t2v", "openvid", i) for i in range(4)])
     state.register_shards("finevideo", "rev", [("future", "future.parquet", None)])
     assert packs.ensure_validation_pack(cfg, state) == []
     monkeypatch.setattr(packs, "MAX_VALIDATION_SHARDS", 1)
-    with pytest.raises(RuntimeError, match="configured modes"):
+    with pytest.raises(RuntimeError, match="independent I2V"):
         packs.ensure_validation_pack(cfg, state)
     monkeypatch.setattr(packs, "MAX_VALIDATION_SHARDS", 32)
     state.set_shard_status("finevideo", "future", "deleted")
-    with pytest.raises(RuntimeError, match="configured modes"):
+    with pytest.raises(RuntimeError, match="independent I2V"):
         packs.ensure_validation_pack(cfg, state)
-    with pytest.raises(ValueError, match="video views"):
-        packs.ensure_validation_pack(
-            replace(cfg, data=replace(cfg.data, image_view_weight=1)), state
-        )
-    pure_text = replace(cfg, data=replace(cfg.data, i2v_probability=0, t2v_probability=1))
-    assert len(packs.ensure_validation_pack(pure_text, state)) == 4
+    assert not (tmp_path / "validation.pt").exists()
     state.close()
 
 
-def test_one_validation_slot_prefers_i2v_but_does_not_wait_for_it():
-    text = val_record("t2v", "openvid", 0)
-    image = val_record("i2v", "openvid", 1)
-    assert packs._validation_videos(iter([text, image]), 1, {"i2v", "t2v"}, 1) == [image]
-    assert packs._validation_videos(iter([text]), 1, {"i2v", "t2v"}, 1) == [text]
+def test_validation_requires_independent_captioned_examples_at_serving_size(cfg):
+    first = val_record("i2v", "finevideo", "scene1")
+    second = dict(first, sample_id="finevideo:scene2")
+    invalid = [
+        dict(val_record("i2v", "openvid", "wide"), width=32),
+        dict(val_record("i2v", "openvid", "short"), frames=1),
+        dict(val_record("i2v", "openvid", "silent"), caption="  "),
+        dict(val_record("i2v", "openvid", "missing"), image_latent=None),
+    ]
+    selected = packs._validation_videos(cfg, iter([first, second, *invalid]))
+    assert len(selected) == 1 and selected[0]["split_group"] == first["split_group"]
 
 
 def test_legacy_artifacts_fail_without_being_overwritten(cfg, tmp_path):
@@ -405,6 +449,8 @@ def make_shard(tmp_path):
     with tarfile.open(path, "w") as archive:
         for name, data in [
             ("bad.mp4", b"invalid media"),
+            ("bad.json", b'{"caption":"A damaged video."}'),
+            ("blank.mp4", video_path.read_bytes()),
             ("good.mp4", video_path.read_bytes()),
             ("good.json", b'{"caption":"A kite flies."}'),
         ]:
@@ -461,5 +507,6 @@ def test_shard_commits_only_on_success_and_logs_only_media_rejections(
     rejections = [
         json.loads(line) for line in (tmp_path / "logs/rejections.jsonl").read_text().splitlines()
     ]
-    assert [r["sample_id"] for r in rejections] == ["openvid:test:bad"]
+    assert [r["sample_id"] for r in rejections] == ["openvid:test:bad", "openvid:test:blank"]
+    assert "nonempty caption" in rejections[1]["error"]
     state.close()

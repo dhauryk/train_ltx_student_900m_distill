@@ -18,9 +18,18 @@ from PIL import Image
 
 from .checkpoint import CheckpointManager, TrainingCursor
 from .config import TrainConfig
-from .distill import condition, euler_step, masked_mean, pack_latents, rollout_window, unpack_latents
+from .distill import (
+    Prediction,
+    condition,
+    euler_step,
+    masked_mean,
+    pack_latents,
+    rollout_window,
+    sample_window_start,
+    unpack_latents,
+)
 from .model import restore_student
-from .packs import iter_pack_records, load_pack
+from .packs import ensure_validation_pack, iter_pack_records
 from .state import StateDB
 
 
@@ -51,6 +60,8 @@ def calculate_shift(
 
 
 class DistillationTrainer:
+    ema: LTXVideoTransformer3DModel | None = None
+
     def __init__(
         self,
         config: TrainConfig,
@@ -66,6 +77,8 @@ class DistillationTrainer:
         self.teacher = pipe.transformer.to(self.device, self.dtype).eval()
         self.teacher.requires_grad_(False)
         self.student = restore_student(student).to(self.device, torch.float32).train()
+        if config.training.ema_decay:
+            self.ema = copy.deepcopy(self.student).requires_grad_(False).eval()
         self.student.enable_gradient_checkpointing()
         self.pipe.vae.requires_grad_(False)
         self.pipe.vae.eval()
@@ -104,6 +117,7 @@ class DistillationTrainer:
             self.scheduler,
             self.scaler,
             self.device,
+            ema=self.ema,
         )
         if (
             loaded is None
@@ -117,8 +131,10 @@ class DistillationTrainer:
             # load_state_dict copies parameters but RoPE has no persistent
             # tensors. Resume with the head selection of the saved model.
             saved_config = json.loads((loaded.path / "student" / "config.json").read_text())
-            self.student.register_to_config(_ltx09b_rope=saved_config.get("_ltx09b_rope"))
-            restore_student(self.student)
+            for model in (self.student, self.ema):
+                if model is not None:
+                    model.register_to_config(_ltx09b_rope=saved_config.get("_ltx09b_rope"))
+                    restore_student(model)
             dataset_state = loaded.payload["dataset_state"]
             for source in ("openvid", "finevideo"):
                 expected = dataset_state[f"{source}_revision"]
@@ -130,15 +146,19 @@ class DistillationTrainer:
                 dataset_state.get("consumed_pack_ids", []),
                 self.cursor.pack_id,
             )
-        self.validation_records = load_pack(config.project.workspace / "validation.pt")
+        self.validation_records = ensure_validation_pack(config, state)
         best = config.project.workspace / "best"
         previous = best.with_name("best.previous")
         if not best.exists() and previous.is_dir():
             previous.replace(best)
-        self.best_validation = (
-            json.loads((best / "metrics.json").read_text())["validation_loss"]
-            if (best / "COMMITTED").exists() else float("inf")
-        )
+        self.best_validation, self.best_step = float("inf"), 0
+        if (best / "COMMITTED").exists():
+            marker = json.loads((best / "COMMITTED").read_text())
+            if marker["config_digest"] != config.digest():
+                raise RuntimeError("Best weights do not belong to this I2V run")
+            previous_metrics = json.loads((best / "metrics.json").read_text())
+            self.best_validation = previous_metrics["validation_loss"]
+            self.best_step = previous_metrics["step"]
         self.lpips = lpips.LPIPS(net="alex", verbose=False).to(self.device).eval()
         self.lpips.requires_grad_(False)
         scheduler_config = self.pipe.scheduler.config
@@ -153,7 +173,7 @@ class DistillationTrainer:
             "max_shift": float(scheduler_config.get("max_shift", 1.15)),
         }
         self._schedules = {}
-        self._teacher_references = {}  # CPU only, one per fixed validation video
+        self._teacher_references = {}  # CPU only, one per (video, seed)
 
     def close(self) -> None:
         self.state.close()
@@ -161,6 +181,8 @@ class DistillationTrainer:
         del self.scheduler
         del self.teacher
         del self.student
+        self.ema = None
+        self._teacher_references.clear()
         del self.pipe
         gc.collect()
         torch.cuda.empty_cache()
@@ -346,37 +368,38 @@ class DistillationTrainer:
         )
 
     def _field(self, model, record, shape, times, mask, scale):
-        # Prepare text once per path. Euler states, CFG differences and losses
-        # stay FP32; autocast only the transformer (as in deployment).
+        # A single paired forward gives both the guided velocity and the
+        # direction contributed by the prompt, even at training scale 1.
         pos, pos_mask, neg, neg_mask = self._padded_prompts(record)
-        paired = scale > 1
-        text = torch.cat((neg, pos)) if paired else pos
-        text_mask = torch.cat((neg_mask, pos_mask)) if paired else pos_mask
-        time_mask = torch.cat((mask, mask)) if paired else mask
+        text = torch.cat((neg, pos))
+        text_mask = torch.cat((neg_mask, pos_mask))
+        time_mask = torch.cat((mask, mask))
+        # Only the trainable student has FP32 master weights. BF16 validation
+        # models run in the same precision as the exported Diffusers pipeline.
+        amp = self.dtype != torch.float32 and model.dtype == torch.float32
 
-        def velocity(tokens, i):
-            with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
+        def predict(tokens, i):
+            with torch.autocast(self.device.type, dtype=self.dtype, enabled=amp):
                 pred = self._forward(
-                    model, torch.cat((tokens, tokens)) if paired else tokens,
+                    model, torch.cat((tokens, tokens)),
                     times[i] * time_mask, text, text_mask, shape, self.config.data.target_fps,
                 )
-            if not paired:
-                return pred
-            unconditional, conditional = pred.chunk(2)
-            return unconditional + scale * (conditional - unconditional)
+            negative, positive = pred.chunk(2)
+            delta = positive - negative
+            return Prediction(positive if scale == 1 else negative + scale * delta, delta)
 
-        return velocity
+        return predict
 
     def _rollout_loss(self, record, noise, rng):
         training = self.config.training
         state, mask = condition(noise, record)
         times, sigmas = self._schedule(state.size(1))
         window = training.rollout_window
-        last_start = len(times) - window
-        # Include the difficult first steps and frequently train all the way to
-        # the clean endpoint, without a 25-step autograd graph or disk cache.
-        start = last_start if rng.random() < 0.25 else rng.randint(0, last_start)
-        scale = rng.uniform(*training.rollout_cfg)
+        start = sample_window_start(
+            rng, len(times) - window,
+            training.rollout_first_probability, training.rollout_last_probability,
+        )
+        scale = self.config.generation.guidance_scale if start == 0 else rng.uniform(*training.rollout_cfg)
         terms = rollout_window(
             state, mask, sigmas,
             self._field(self.student, record, noise.shape, times, mask, scale),
@@ -384,8 +407,13 @@ class DistillationTrainer:
             start=start, length=window, student_prefix=rng.random() < training.student_prefix_probability,
             spatial_tokens=noise.size(-1) * noise.size(-2),
         )
-        return {"loss": terms["rollout_kd"] + training.trajectory_weight * terms["path"]
-                + training.temporal_weight * terms["temporal"], **terms}
+        loss = (
+            terms["rollout_kd"] + training.cfg_delta_weight * terms["cfg_delta"]
+            + training.trajectory_weight * terms["path"] + training.temporal_weight * terms["temporal"]
+        )
+        if start == 0:
+            terms["first_cfg_delta"] = terms["cfg_delta"]  # diagnostic, not another loss
+        return {"loss": loss, **terms}
 
     @torch.no_grad()
     def _endpoint(
@@ -399,7 +427,7 @@ class DistillationTrainer:
         times, sigmas = self._schedule(packed.size(1))
         field = self._field(model, record, latent_shape, times, mask, self.config.validation.guidance_scale)
         for i in range(len(times)):
-            packed = euler_step(packed, field(packed, i), sigmas[i + 1] - sigmas[i], mask)
+            packed = euler_step(packed, field(packed, i).velocity, sigmas[i + 1] - sigmas[i], mask)
         return unpack_latents(
             packed,
             latent_shape[2],
@@ -432,7 +460,8 @@ class DistillationTrainer:
             return_dict=False,
         )[0]
         last = video.shape[2] - 1
-        indices = sorted({min(8, last), last // 2, last})
+        # Score motion throughout the clip, never the supplied image at index 0.
+        indices = sorted({max(1, round(i * last / 6)) for i in range(1, 7)})
         frames = video[:, :, indices].permute(0, 2, 1, 3, 4)
         frames = frames.reshape(-1, 3, frames.shape[-2], frames.shape[-1])
         return F.interpolate(
@@ -443,17 +472,20 @@ class DistillationTrainer:
         ).clamp(-1.0, 1.0)
 
     @torch.no_grad()
-    def endpoint_metrics(self, record: dict, preview: bool = False) -> dict[str, float]:
+    def endpoint_metrics(
+        self,
+        record: dict,
+        student: LTXVideoTransformer3DModel,
+        seed_index: int,
+        preview: Path | None = None,
+    ) -> dict[str, float]:
         clean = record["latents"].unsqueeze(0)
         sample_id = record["sample_id"]
-        seed = stateless_seed(self.config.project.seed, sample_id, "validation-endpoint")
-        generator = torch.Generator(device=self.device).manual_seed(seed)
-        initial = torch.randn(
-            clean.shape,
-            generator=generator,
-            device=self.device,
-            dtype=torch.float32,
-        )
+        seed = stateless_seed(self.config.project.seed, sample_id, "validation-endpoint", seed_index)
+        # CPU RNG keeps the same noise even across GPUs with different SM counts.
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        initial = torch.randn(clean.shape, generator=generator, device="cpu", dtype=torch.float32).to(self.device)
+
         def decode(z):
             # Some LTX VAE variants inject noise. Pair it too, without
             # perturbing the RNG sequence restored with the optimizer.
@@ -463,26 +495,24 @@ class DistillationTrainer:
                     torch.cuda.manual_seed(seed)
                 return self._decode_frames(z)
 
-        if sample_id not in self._teacher_references:
+        key = (sample_id, seed)
+        if key not in self._teacher_references:
             target = self._endpoint(self.teacher, record, initial)
-            self._teacher_references[sample_id] = (target.cpu(), decode(target).cpu())
-        teacher_endpoint, teacher_frames = (v.to(self.device) for v in self._teacher_references[sample_id])
-        student_endpoint = self._endpoint(self.student, record, initial)
+            self._teacher_references[key] = (target.cpu(), decode(target).cpu())
+        teacher_endpoint, teacher_frames = (v.to(self.device) for v in self._teacher_references[key])
+        student_endpoint = self._endpoint(student, record, initial)
         # Do not reward the student for the first I2V latent: it is copied.
-        first = int(record["mode"] == "i2v")
-        endpoint_mse = F.mse_loss(student_endpoint[:, :, first:], teacher_endpoint[:, :, first:])
+        endpoint_mse = F.mse_loss(student_endpoint[:, :, 1:], teacher_endpoint[:, :, 1:])
         motion_error = F.l1_loss(student_endpoint.diff(dim=2), teacher_endpoint.diff(dim=2))
         student_frames = decode(student_endpoint)
         perceptual = self.lpips(student_frames, teacher_frames).mean()
-        if preview:
+        if preview is not None:
             rows = [torch.cat(list(frames.unbind()), dim=-1) for frames in (teacher_frames, student_frames)]
             rgb = torch.cat(rows, dim=-2).permute(1, 2, 0).add(1).mul(127.5).round().byte().cpu().numpy()
-            folder = self.config.project.workspace / "previews"
-            folder.mkdir(exist_ok=True)
-            dest = folder / f"{record['mode']}-latest.jpg"
-            tmp = dest.with_suffix(".tmp")
+            preview.parent.mkdir(exist_ok=True)
+            tmp = preview.with_suffix(".tmp")
             Image.fromarray(rgb).save(tmp, format="JPEG", quality=92)
-            tmp.replace(dest)
+            tmp.replace(preview)
         return {
             "endpoint_mse": float(endpoint_mse.cpu()),
             "endpoint_lpips": float(perceptual.cpu()),
@@ -502,6 +532,13 @@ class DistillationTrainer:
         self.scheduler.step()
         self.optimizer.zero_grad(set_to_none=True)
         self.cursor.update += 1
+        if self.ema is not None:
+            # Start with the first optimized model, not the untrained initialization.
+            # The warmup depends only on the checkpointed update counter.
+            blend = max(1.0 - self.config.training.ema_decay, 10.0 / (9 + self.cursor.update))
+            with torch.no_grad():
+                for avg, live in zip(self.ema.parameters(), self.student.parameters(), strict=True):
+                    avg.lerp_(live, blend)
         self.cursor.microbatch = 0
         self.cursor.phase = (
             "repair"
@@ -527,6 +564,7 @@ class DistillationTrainer:
             self.scaler,
             self.cursor,
             dataset_state,
+            ema=self.ema,
         )
         self.state.mark_checkpoint_committed(self.cursor.update)
         protected_packs = self.checkpoints.referenced_pack_ids()
@@ -543,21 +581,21 @@ class DistillationTrainer:
             self.state.set_pack_status(pack["pack_id"], "deleted")
         return path
 
-    def _save_best(self, metrics: dict[str, float]) -> None:
-        if not math.isfinite(metrics["validation_loss"]):
-            raise FloatingPointError(f"Non-finite endpoint validation at update {self.cursor.update}")
-        if metrics["validation_loss"] >= self.best_validation:
-            return
+    def _save_best(self, candidate: LTXVideoTransformer3DModel, metrics: dict, preview: Path) -> None:
         target = self.config.project.workspace / "best"
         temporary = target.with_name("best.tmp")
         shutil.rmtree(temporary, ignore_errors=True)
-        self.student.save_pretrained(temporary, safe_serialization=True)
+        candidate.save_pretrained(temporary, safe_serialization=True)
+        shutil.copyfile(preview, temporary / "preview.jpg")
         (temporary / "metrics.json").write_text(
             json.dumps(metrics, indent=2),
             encoding="utf-8",
         )
         (temporary / "COMMITTED").write_text(
-            json.dumps({"config_digest": self.config.digest(), "step": self.cursor.update}),
+            json.dumps({
+                "config_digest": self.config.digest(), "step": self.cursor.update,
+                "variant": metrics["variant"],
+            }),
             encoding="utf-8",
         )
         previous = target.with_name("best.previous")
@@ -566,40 +604,78 @@ class DistillationTrainer:
             target.replace(previous)
         temporary.replace(target)
         self.best_validation = metrics["validation_loss"]
+        self.best_step = self.cursor.update
         shutil.rmtree(previous, ignore_errors=True)
 
+    def _score_i2v(
+        self, candidate: LTXVideoTransformer3DModel, records: list[dict], preview: Path,
+    ) -> dict[str, float]:
+        rows = [
+            self.endpoint_metrics(
+                record, candidate, seed_index, preview if i == 0 and seed_index == 0 else None
+            )
+            for i, record in enumerate(records)
+            for seed_index in range(self.config.validation.seeds_per_sample)
+        ]
+        scores = {key: sum(row[key] for row in rows) / len(rows) for key in rows[0]}
+        scores["validation_loss"] = (
+            scores["endpoint_lpips"] + 0.25 * scores["endpoint_mse"]
+            + 0.10 * scores["endpoint_motion_error"]
+        )
+        if not math.isfinite(scores["validation_loss"]):
+            raise FloatingPointError(f"Non-finite I2V validation at update {self.cursor.update}")
+        return scores
+
     @torch.no_grad()
-    def validate(self) -> dict[str, float]:
+    def validate(self) -> dict:
+        records = [r for r in self.validation_records if r["mode"] == "i2v"]
+        if not records:
+            raise ValueError("Selection requires held-out image + prompt examples")
         was_training = self.student.training
         self.student.eval()
         totals = {"kd": 0.0, "task": 0.0}
-        groups = {}
+        sources = {"online": self.student}
+        if self.ema is not None:
+            sources["ema"] = self.ema
+        folder = self.config.project.workspace / "previews"
+        previews = {name: folder / f"i2v-{name}-latest.jpg" for name in sources}
         try:
-            for record in self.validation_records:
+            # Single-step diagnostics always describe the live training weights.
+            for record in records:
                 losses = self.compute_loss(record, validation=True)
                 for key in totals:
                     totals[key] += losses[key].item()
-                if record["mode"] != "image":
-                    group = groups.setdefault(record["mode"], [])
-                    group.append(self.endpoint_metrics(record, preview=not group))
+
+            # Never round-trip live optimizer or EMA parameters through BF16.
+            # Reuse one serving-precision model for both candidates and export.
+            candidate = copy.deepcopy(self.student).requires_grad_(False).to(dtype=self.dtype)
+            scores = {}
+            for variant, source in sources.items():
+                if source is not self.student:
+                    candidate.load_state_dict(source.state_dict())
+                scores[variant] = self._score_i2v(candidate, records, previews[variant])
+            winner = min(scores, key=lambda name: scores[name]["validation_loss"])
+            metrics = {
+                "step": self.cursor.update, "variant": winner,
+                "cfg": self.config.validation.guidance_scale,
+                "i2v_count": len(records), "seeds_per_sample": self.config.validation.seeds_per_sample,
+                **{k: v / len(records) for k, v in totals.items()},
+                **{f"{k}_validation_loss": v["validation_loss"] for k, v in scores.items()},
+                **scores[winner],
+            }
+            latest = folder / "i2v-latest.jpg"
+            temp = latest.with_suffix(".tmp")
+            shutil.copyfile(previews[winner], temp)
+            temp.replace(latest)
+            metrics["new_best"] = metrics["validation_loss"] < self.best_validation
+            if metrics["new_best"]:
+                candidate.load_state_dict(sources[winner].state_dict())
+                self._save_best(candidate, metrics, latest)
+            metrics["best_step"] = self.best_step
+            metrics["best_validation_loss"] = self.best_validation
         finally:
             self.pipe.vae.to("cpu")
             self.student.train(was_training)
-        if not groups:
-            raise ValueError("Endpoint validation requires held-out video, not just still images")
-        metrics = {k: v / len(self.validation_records) for k, v in totals.items()}
-        for mode, group in groups.items():
-            metrics[f"{mode}_count"] = len(group)
-            for k in group[0]:
-                metrics[f"{mode}_{k}"] = sum(row[k] for row in group) / len(group)
-        for k in ("endpoint_mse", "endpoint_lpips", "endpoint_motion_error"):
-            metrics[k] = sum(metrics[f"{mode}_{k}"] for mode in groups) / len(groups)
-        # Choose weights for the generated video, not for easy single-step KD.
-        metrics["validation_loss"] = (metrics["endpoint_lpips"] + 0.25 * metrics["endpoint_mse"]
-                                      + 0.10 * metrics["endpoint_motion_error"])
-        metrics["step"] = self.cursor.update
-        metrics["cfg"] = self.config.validation.guidance_scale
-        self._save_best(metrics)
         logdir = self.config.project.workspace / "logs"
         logdir.mkdir(exist_ok=True)
         with (logdir / "validation.jsonl").open("a", encoding="utf-8") as log:
@@ -607,7 +683,7 @@ class DistillationTrainer:
         return metrics
 
     def smoke_test(self) -> dict[str, float]:
-        record = next((r for r in self.validation_records if r["mode"] == "i2v"), self.validation_records[0])
+        record = self.validation_records[0]
         seed = stateless_seed(self.config.project.seed, "smoke-test")
         noise = torch.randn(
             (1, *record["latents"].shape), device=self.device,
@@ -631,8 +707,9 @@ class DistillationTrainer:
                 **{k: v.item() for k, v in terms.items()},
             }
             self.optimizer.zero_grad(set_to_none=True)
-            self.student.eval()
-            result.update(self.endpoint_metrics(record, preview=True))
+            candidate = copy.deepcopy(self.student).eval().requires_grad_(False).to(dtype=self.dtype)
+            preview = self.config.project.workspace / "previews" / "i2v-smoke.jpg"
+            result.update(self.endpoint_metrics(record, candidate, seed_index=0, preview=preview))
             result["peak_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
             return result
         finally:

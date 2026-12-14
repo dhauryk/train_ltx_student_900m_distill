@@ -1,6 +1,8 @@
 """Packed 128-channel LTX latents. Keep Euler states/targets in FP32."""
 
+import random
 from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -34,7 +36,26 @@ def euler_step(state, velocity, delta_sigma, mask):
     return state + delta_sigma * velocity.float() * mask.unsqueeze(-1)
 
 
-Field = Callable[[torch.Tensor, int], torch.Tensor]
+class Prediction(NamedTuple):
+    velocity: torch.Tensor
+    cfg_delta: torch.Tensor  # positive minus negative, before guidance scaling
+
+
+Field = Callable[[torch.Tensor, int], Prediction]
+
+
+def sample_window_start(
+    rng: random.Random, last_start: int, first_probability: float, last_probability: float,
+) -> int:
+    """Give both ends explicit mass; do not draw them again from the interior."""
+    if last_start == 0:
+        return 0
+    draw = rng.random()
+    if draw < first_probability:
+        return 0
+    if draw < first_probability + last_probability:
+        return last_start
+    return rng.randrange(1, last_start) if last_start > 1 else rng.randrange(2)
 
 
 def rollout_window(
@@ -60,35 +81,38 @@ def rollout_window(
     with torch.no_grad():
         for i in range(start):
             dt = sigmas[i + 1] - sigmas[i]
-            target = euler_step(target, teacher(target, i), dt, mask)
+            target = euler_step(target, teacher(target, i).velocity, dt, mask)
             if student_prefix:
-                state = euler_step(state, student(state, i), dt, mask)
+                state = euler_step(state, student(state, i).velocity, dt, mask)
         if not student_prefix:
             state = target
 
+    local, guidance = [], []
     for i in range(start, stop):
         dt = sigmas[i + 1] - sigmas[i]
         with torch.no_grad():
-            target_velocity = teacher(target, i)
-            # Local KD is only meaningful on the same input. On a student's
-            # off-trajectory input, ask the teacher how to recover there, too.
-            if i == start:
-                correction = (
-                    teacher(state.detach(), i) if student_prefix and start else target_velocity
-                )
-            target = euler_step(target, target_velocity, dt, mask)
-        velocity = student(state, i)
-        if i == start:
-            local = masked_mean((velocity.float() - correction.float()).square(), mask)
-        state = euler_step(state, velocity, dt, mask)
+            reference = teacher(target, i)
+            # The teacher trajectory must stay independent. Supervise velocity
+            # and prompt response on the student's *actual* input at each step.
+            correction = reference if state is target else teacher(state.detach(), i)
+            target = euler_step(target, reference.velocity, dt, mask)
+        prediction = student(state, i)
+        local.append(masked_mean((prediction.velocity - correction.velocity).square(), mask))
+        guidance.append(masked_mean((prediction.cfg_delta - correction.cfg_delta).square(), mask))
+        state = euler_step(state, prediction.velocity, dt, mask)
 
-    # Compensate for small Euler steps: an unscaled next-state MSE nearly
-    # vanishes even for a poor velocity predictor. Huber limits outliers.
-    error = (state - target) / (sigmas[start] - sigmas[stop]).clamp_min(0.1)
+    # The first three steps can span just 0.027 in sigma. Normalize by the
+    # actual span; Huber bounds outliers without suppressing early windows.
+    error = (state - target) / (sigmas[start] - sigmas[stop]).clamp_min(1e-6)
     path = masked_mean(F.smooth_l1_loss(error, torch.zeros_like(error), reduction="none"), mask)
     difference = error[:, spatial_tokens:] - error[:, :-spatial_tokens]
     temporal = masked_mean(
         F.smooth_l1_loss(difference, torch.zeros_like(difference), reduction="none"),
         mask[:, spatial_tokens:],
     )
-    return {"rollout_kd": local, "path": path, "temporal": temporal}
+    return {
+        "rollout_kd": torch.stack(local).mean(),
+        "cfg_delta": torch.stack(guidance).mean(),
+        "path": path,
+        "temporal": temporal,
+    }

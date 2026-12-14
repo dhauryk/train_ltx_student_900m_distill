@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,7 @@ class DataConfig:
     image_view_weight: float
     t2v_probability: float
     i2v_probability: float
+    generation_bucket_probability: float
     pack_target_mb: int
     shuffle_seed: int
     max_caption_tokens: int
@@ -76,6 +78,7 @@ class OptimizationConfig:
     warmup_updates: int
     weight_decay: float
     max_grad_norm: float
+    ema_decay: float
     task_loss_weight_repair: float
     task_loss_weight_main: float
     caption_dropout: float
@@ -86,8 +89,11 @@ class OptimizationConfig:
     rollout_probability: float = 0.25
     rollout_ramp_updates: int = 2000
     rollout_window: int = 3
+    rollout_first_probability: float = 0.25
+    rollout_last_probability: float = 0.25
     student_prefix_probability: float = 0.5
     rollout_cfg: tuple[float, float] = (1.0, 3.0)
+    cfg_delta_weight: float = 1.0
     trajectory_weight: float = 1.0
     temporal_weight: float = 0.15
 
@@ -95,6 +101,8 @@ class OptimizationConfig:
 @dataclass(frozen=True)
 class ValidationConfig:
     samples: int
+    holdout_percent: int
+    seeds_per_sample: int
     guidance_scale: float
     inference_steps: int
 
@@ -111,6 +119,10 @@ class GenerationConfig:
     inference_steps: int
     guidance_scale: float
     seed: int
+
+    @property
+    def bucket(self) -> Bucket:
+        return Bucket(self.height, self.width, self.frames)
 
 
 @dataclass(frozen=True)
@@ -130,13 +142,14 @@ class TrainConfig:
         student = asdict(self.student)
         student.pop("initialization_path")
         payload = {
-            "schema": "standalone-i2v-trajectory-v2",
+            "schema": "i2v-cfg-ema-v3",
             "seed": self.project.seed,
             "teacher": asdict(self.teacher),
             "student": student,
             "data": asdict(self.data),
             "training": asdict(self.training),
             "validation": asdict(self.validation),
+            "generation_bucket": asdict(self.generation.bucket),
             "cfg_negative_prompt": self.generation.negative_prompt,
         }
         return hashlib.sha256(
@@ -165,6 +178,7 @@ def load_config(path: str | Path) -> TrainConfig:
         image_view_weight=float(data_raw["image_view_weight"]),
         t2v_probability=float(data_raw["t2v_probability"]),
         i2v_probability=float(data_raw["i2v_probability"]),
+        generation_bucket_probability=float(data_raw["generation_bucket_probability"]),
         pack_target_mb=int(data_raw["pack_target_mb"]),
         shuffle_seed=int(data_raw["shuffle_seed"]),
         max_caption_tokens=int(data_raw["max_caption_tokens"]),
@@ -182,11 +196,38 @@ def load_config(path: str | Path) -> TrainConfig:
         generation=GenerationConfig(**generation_raw),
     )
     training = config.training
+    val, gen = config.validation, config.generation
+    if not 0 <= data.generation_bucket_probability <= 1:
+        raise ValueError("generation_bucket_probability must be in [0, 1]")
+    if not (0 < data.i2v_probability <= 1 and 0 <= data.t2v_probability <= 1
+            and 0 <= data.image_view_weight < 1):
+        raise ValueError("I2V training requires image-conditioned video examples")
+    if (
+        gen.bucket not in data.buckets or gen.frames <= 1 or (gen.frames - 1) % 8
+        or min(gen.width, gen.height, gen.fps) <= 0 or gen.width % 32 or gen.height % 32
+    ):
+        raise ValueError("Generation must use an LTX video bucket (32-aligned, 8k+1 frames)")
+    if (
+        gen.fps != data.target_fps or gen.inference_steps != val.inference_steps
+        or gen.guidance_scale != val.guidance_scale
+    ):
+        raise ValueError("Training FPS, validation steps and CFG must match generation")
+    counts = (val.samples, val.seeds_per_sample, val.holdout_percent)
+    if not all(type(x) is int and x > 0 for x in counts) or val.holdout_percent >= 100:
+        raise ValueError("Validation needs positive samples/seeds and holdout_percent in [1, 99]")
     if not 1 <= training.rollout_window <= config.validation.inference_steps:
         raise ValueError("rollout_window must fit the denoising schedule")
     if not 0 <= training.rollout_probability <= 1 or not 0 <= training.student_prefix_probability <= 1:
         raise ValueError("rollout probabilities must be in [0, 1]")
+    first, last = training.rollout_first_probability, training.rollout_last_probability
+    if not (0 <= first <= 1 and 0 <= last <= 1 and first + last <= 1):
+        raise ValueError("First and last rollout probabilities must be nonnegative and sum to at most 1")
+    if not 0 <= training.ema_decay < 1:
+        raise ValueError("ema_decay must be in [0, 1)")
+    weights = (training.cfg_delta_weight, training.trajectory_weight, training.temporal_weight)
+    if not all(math.isfinite(w) and w >= 0 for w in weights):
+        raise ValueError("Rollout loss weights must be finite and nonnegative")
     lo, hi = training.rollout_cfg
-    if not 1 <= lo <= hi:
-        raise ValueError("rollout_cfg must be [min, max], with min >= 1")
+    if not 1 <= lo <= gen.guidance_scale <= hi or not math.isfinite(hi):
+        raise ValueError("rollout_cfg must contain the generation CFG and have min >= 1")
     return config
