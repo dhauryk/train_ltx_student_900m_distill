@@ -84,6 +84,17 @@ validation:
   guidance_scale: 2.0
   inference_steps: 25
 
+# Visual controls only. Editing these does not change the training run or scores.
+previews:
+  - name: times_square
+    image: times_square_512_square.jpg
+    prompt: Yellow taxis drive forward through Times Square as pedestrians walk along the sidewalks. The camera stays steady and the traffic moves smoothly.
+    seed: 42
+  - name: person
+    image: girl_project_crop_512x512.jpg
+    prompt: A woman blinks, smiles naturally and turns her head slightly as a gentle breeze moves her hair. The camera stays steady.
+    seed: 42
+
 generation:
   image: girl_project_crop_512x512.jpg
   prompt: A cinematic close-up video of a woman blinking, smiling naturally, and turning her head slightly while her hair moves in a gentle breeze.

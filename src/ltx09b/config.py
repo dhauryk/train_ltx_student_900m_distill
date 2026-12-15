@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -126,6 +127,14 @@ class GenerationConfig:
 
 
 @dataclass(frozen=True)
+class PreviewConfig:
+    name: str
+    image: Path
+    prompt: str
+    seed: int
+
+
+@dataclass(frozen=True)
 class TrainConfig:
     root: Path
     project: ProjectConfig
@@ -135,10 +144,11 @@ class TrainConfig:
     training: OptimizationConfig
     validation: ValidationConfig
     generation: GenerationConfig
+    previews: tuple[PreviewConfig, ...] = ()
 
     def digest(self) -> str:
-        # A bind mount (/app vs ~/...) or different preview image is not a new
-        # training run. Conditioning format, objective and training options are.
+        # Fixed visual controls are deliberately excluded: they never enter
+        # calibration, training, validation scores or checkpoint selection.
         student = asdict(self.student)
         student.pop("initialization_path")
         payload = {
@@ -159,6 +169,22 @@ class TrainConfig:
 
 def _source(raw: dict[str, Any]) -> SourceConfig:
     return SourceConfig(**raw)
+
+
+def _previews(root: Path, entries: list[dict], default_seed: int) -> tuple[PreviewConfig, ...]:
+    previews = []
+    names = set()
+    for entry in entries:
+        name = entry["name"]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name) or name.casefold() in names:
+            raise ValueError(f"Invalid or duplicate preview name: {name!r}")
+        names.add(name.casefold())
+        prompt = entry["prompt"].strip()
+        seed = entry.get("seed", default_seed)
+        if not prompt or type(seed) is not int or not 0 <= seed < 2**64:
+            raise ValueError(f"Invalid preview prompt or seed for {name}")
+        previews.append(PreviewConfig(name, root / entry["image"], prompt, seed))
+    return tuple(previews)
 
 
 def load_config(path: str | Path) -> TrainConfig:
@@ -194,6 +220,7 @@ def load_config(path: str | Path) -> TrainConfig:
         training=OptimizationConfig(**raw["training"]),
         validation=ValidationConfig(**raw["validation"]),
         generation=GenerationConfig(**generation_raw),
+        previews=_previews(root, raw.get("previews", []), generation_raw["seed"]),
     )
     training = config.training
     val, gen = config.validation, config.generation

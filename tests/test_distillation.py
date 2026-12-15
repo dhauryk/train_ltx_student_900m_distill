@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import av
 import pytest
 import torch
 from diffusers import (
@@ -19,6 +20,7 @@ from diffusers import (
 from ltx09b.config import load_config
 from ltx09b.distill import Prediction, condition, pack_latents, rollout_window, sample_window_start
 from ltx09b.packs import DATA_VERSION
+from ltx09b.previews import FixedPreviews
 from ltx09b.state import StateDB
 from ltx09b.trainer import DistillationTrainer
 
@@ -303,6 +305,8 @@ def test_digest_is_independent_of_mount_but_tracks_training(mini, tmp_path):
         generation=replace(cfg.generation, image=tmp_path / "another.jpg", seed=3),
     )
     assert moved.digest() == cfg.digest()
+    assert replace(cfg, previews=()).digest() == cfg.digest()
+    assert replace(cfg, previews=(replace(cfg.previews[0], prompt="A different scene"),)).digest() == cfg.digest()
     assert replace(cfg, training=replace(cfg.training, rollout_window=1)).digest() != cfg.digest()
     assert replace(cfg, generation=replace(cfg.generation, width=768)).digest() != cfg.digest()
     assert replace(cfg, training=replace(cfg.training, ema_decay=0)).digest() != cfg.digest()
@@ -320,6 +324,82 @@ class Decode(torch.nn.Module):
 class Distance(torch.nn.Module):
     def forward(self, a, b):
         return (a - b).abs().mean()
+
+
+def test_fixed_controls_are_real_mp4s_and_do_not_enter_selection(mini, tmp_path, monkeypatch):
+    trainer, rec = mini
+    cfg = trainer.config
+    assert [p.image.name for p in cfg.previews] == ["times_square_512_square.jpg", "girl_project_crop_512x512.jpg"]
+    trainer.config = replace(
+        cfg, project=replace(cfg.project, workspace=tmp_path),
+        generation=replace(cfg.generation, height=64, width=64, inference_steps=4),
+    )
+
+    class PreviewVAE(Decode):
+        device = torch.device("cpu")
+
+        def encode(self, pixels):
+            small = pixels[..., ::32, ::32]
+            return SimpleNamespace(latents=torch.cat((small, small[:, :1]), dim=1))
+
+        def decode(self, value, timestep, return_dict):
+            return (torch.nn.functional.interpolate(value[:, :3], size=(49, 64, 64)),)
+
+    trainer.pipe.vae = PreviewVAE()
+    trainer.lpips = Distance()
+    trainer.validation_records = [rec]
+    trainer._teacher_references = {}
+    trainer.best_validation = float("inf")
+    trainer.ema = copy.deepcopy(trainer.student).eval().requires_grad_(False)
+    negative = trainer.cfg_negative["prompt_embeds"][None]
+    mask = trainer.cfg_negative["prompt_mask"][None]
+    monkeypatch.setattr(trainer.pipe, "encode_prompt", lambda **kw: (negative + 1, mask, None, None))
+    trainer.fixed_previews = FixedPreviews(trainer.config, trainer.pipe, negative, mask)
+    rng = torch.get_rng_state()
+    metrics = trainer.validate()
+    assert torch.equal(rng, torch.get_rng_state())
+    assert metrics["i2v_count"] == 1 and metrics["validation_loss"] == pytest.approx(0)
+    assert len(trainer._teacher_references) == 2
+    folder = tmp_path / "previews"
+    for name in ("times_square", "person"):
+        for variant in ("teacher", "online", "ema", "best"):
+            with av.open(str(folder / f"{name}-{variant}.mp4")) as clip:
+                assert clip.streams.video[0].average_rate == 25
+                assert sum(1 for _ in clip.decode(video=0)) == 50
+        assert (folder / f"{name}-best.mp4").read_bytes() == (
+            folder / f"{name}-{metrics['variant']}.mp4"
+        ).read_bytes()
+
+
+def test_fixed_controls_backfill_the_real_best_and_reuse_cached_videos(mini, tmp_path, monkeypatch):
+    trainer, _ = mini
+    cfg = replace(trainer.config, project=replace(trainer.config.project, workspace=tmp_path))
+    neg = trainer.cfg_negative["prompt_embeds"][None]
+    mask = trainer.cfg_negative["prompt_mask"][None]
+    monkeypatch.setattr(trainer.pipe, "encode_prompt", lambda **kw: (neg, mask, None, None))
+    controls = FixedPreviews(cfg, trainer.pipe, neg, mask)
+    candidate = copy.deepcopy(trainer.student).eval().requires_grad_(False)
+    candidate.proj_out.bias.fill_(1)
+    candidate.save_pretrained(tmp_path / "best")
+    online = copy.deepcopy(candidate)
+    online.proj_out.bias.fill_(2)
+    calls = []
+
+    def render(pipe, model, label, staging):
+        calls.append(label)
+        for case in cfg.previews:
+            (staging / f"{case.name}-{label}.mp4").write_text(str(int(model.proj_out.bias[0])))
+
+    monkeypatch.setattr(controls, "_render", render)
+    metrics = dict(step=2000, best_step=1000, new_best=False, variant="online")
+    controls.publish(trainer.pipe, candidate, {"online": online}, metrics)
+    assert calls == ["teacher", "online", "best"]
+    assert (controls.folder / "person-best.mp4").read_text() == "1"
+    assert (controls.folder / "person-online.mp4").read_text() == "2"
+    calls.clear()
+    controls.publish(trainer.pipe, candidate, {"online": online}, dict(metrics, step=3000))
+    assert calls == ["online"]
+    assert json.loads((controls.folder / "fixed.json").read_text())["best_step"] == 1000
 
 
 @pytest.mark.parametrize("winner", ["online", "ema"])
@@ -380,6 +460,7 @@ def test_cuda_i2v_training_export_and_resume(mini, tmp_path, monkeypatch):
     cfg = replace(
         cfg,
         project=replace(cfg.project, workspace=tmp_path),
+        previews=(),
         generation=replace(cfg.generation, width=64, height=64, frames=17),
         validation=replace(cfg.validation, samples=1, inference_steps=25),
         training=replace(cfg.training, rollout_probability=1, rollout_ramp_updates=1,

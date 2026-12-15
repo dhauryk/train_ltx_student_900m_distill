@@ -175,6 +175,22 @@ and never decide the winner.
   `COMMITTED` with its step and variant, and `preview.jpg`. Replaced only
   on a new all-time low, independently of the two rolling training checkpoints.
 
+### Fixed video previews
+
+Each full validation also renders the `previews` entries in `config/train.yaml`:
+`times_square_512_square.jpg` (moving traffic) and `girl_project_crop_512x512.jpg`
+(portrait). Keep both JPEGs alongside `train.py`. The Dockerfile includes them.
+Look in `workspace/previews/` for `times_square-{teacher,online,ema,best}.mp4`
+and `person-{teacher,online,ema,best}.mp4` (two seconds at 25 FPS).
+
+All variants of a scene use the same image, prompt, seed and generation settings.
+`online` and `ema` refresh each validation; `teacher` is cached and `best` tracks
+the all-time winning weights. If the controls are added mid-run, missing best
+videos are rendered from the saved `workspace/best/`. `fixed.json` records the
+inputs, latest validation step and best step. The controls never contribute to
+the training loss or scores. Restart the process to load changes to `previews`
+without resetting the workspace. Use `previews: []` to disable these videos.
+
 Configure `config/train.yaml` before creating a workspace. Training, data,
 validation, generation geometry and the CFG negative prompt are part of the
 run signature. Changing the example input, positive prompt or generation seed

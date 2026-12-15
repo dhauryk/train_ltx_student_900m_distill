@@ -29,7 +29,7 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY config ./config
 COPY train.py generate.py ./
-COPY girl_project_crop_512x512.jpg ./
+COPY girl_project_crop_512x512.jpg times_square_512_square.jpg ./
 COPY docker/entrypoint.sh /entrypoint.sh
 
 RUN poetry config virtualenvs.create false \

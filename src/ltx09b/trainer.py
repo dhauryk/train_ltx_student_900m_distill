@@ -7,6 +7,7 @@ import json
 import math
 import random
 import shutil
+import warnings
 from pathlib import Path
 
 import lpips
@@ -30,6 +31,7 @@ from .distill import (
 )
 from .model import restore_student
 from .packs import ensure_validation_pack, iter_pack_records
+from .previews import FixedPreviews
 from .state import StateDB
 
 
@@ -61,6 +63,7 @@ def calculate_shift(
 
 class DistillationTrainer:
     ema: LTXVideoTransformer3DModel | None = None
+    fixed_previews: FixedPreviews | None = None
 
     def __init__(
         self,
@@ -95,6 +98,8 @@ class DistillationTrainer:
             )
         length = int(neg_mask[0].sum())
         self.cfg_negative = {"prompt_embeds": neg[0, :length], "prompt_mask": neg_mask[0, :length].bool()}
+        if config.previews:
+            self.fixed_previews = FixedPreviews(config, pipe, neg, neg_mask)
         self.pipe.text_encoder.to("cpu")
         self.optimizer = torch.optim.AdamW(
             self.student.parameters(),
@@ -182,6 +187,7 @@ class DistillationTrainer:
         del self.teacher
         del self.student
         self.ema = None
+        self.fixed_previews = None
         self._teacher_references.clear()
         del self.pipe
         gc.collect()
@@ -673,6 +679,12 @@ class DistillationTrainer:
                 self._save_best(candidate, metrics, latest)
             metrics["best_step"] = self.best_step
             metrics["best_validation_loss"] = self.best_validation
+            if self.fixed_previews is not None:
+                try:
+                    self.fixed_previews.publish(self.pipe, candidate, sources, metrics)
+                except (OSError, RuntimeError, ValueError, ImportError) as error:
+                    # A missing codec or failed MP4 export must not lose an optimizer boundary.
+                    warnings.warn(f"Fixed video previews failed at step {self.cursor.update}: {error}", stacklevel=2)
         finally:
             self.pipe.vae.to("cpu")
             self.student.train(was_training)

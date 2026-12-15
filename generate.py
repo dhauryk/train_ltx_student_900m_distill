@@ -266,6 +266,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     import torch
     from PIL import Image
 
+    from ltx09b.previews import two_second_frames
+
     with image_path.open("rb") as handle:
         image_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
         handle.seek(0)
@@ -275,13 +277,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     sampling["max_sequence_length"] = min(config.data.max_caption_tokens, pipe.tokenizer_max_length)
     pipe.vae.enable_tiling()
     with torch.inference_mode():
-        frames = list(pipe(
+        result = pipe(
             image=image, **sampling, generator=torch.Generator(device=pipe.device).manual_seed(seed),
             output_type="pil",
-        ).frames[0])
+        )
     fps = config.generation.fps
-    target_frames = fps * 2
-    frames += [frames[-1]] * max(0, target_frames - len(frames))
+    frames = two_second_frames(result.frames[0], fps)
     manifest = {
         "requested_weights": args.weights, "weights": asdict(choice),
         "config": {"path": str(config_path), "digest": config.digest(),
@@ -291,10 +292,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         "scheduler_config": json.loads(pipe.scheduler.to_json_string()),
         "settings": {**sampling, "seed": seed, "image": str(image_path),
                      "image_sha256": image_sha256, "dtype": "bfloat16",
-                     "exported_frames": target_frames},
+                     "exported_frames": len(frames)},
         "video": str(output),
     }
-    sidecar = _publish_preview(output, frames[:target_frames], fps, manifest)
+    sidecar = _publish_preview(output, frames, fps, manifest)
     print(f"{output}\n{sidecar}")
 
 
