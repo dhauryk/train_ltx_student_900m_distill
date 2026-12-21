@@ -12,4 +12,3 @@ services:
     volumes:
       - ./workspace:/app/workspace
       - ./outputs:/app/outputs
-      - /home/admin/ml_projects/test:/home/admin/ml_projects/test

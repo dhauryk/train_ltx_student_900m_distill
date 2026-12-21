@@ -276,12 +276,6 @@ training again. The loop ends only after `max_updates`, when `train.py` writes
 `workspace/TRAINING_COMPLETE`. A container killed by the GPU runtime is
 restarted by `restart: on-failure`.
 
-On the first Docker start, `cleanup_after_3_months.sh` records the time in
-`.cleanup_started_at`. Three calendar months later it deletes every file in
-`/home/admin/ml_projects/test`, including itself, and the container exits.
-Rebuild the image after adding this script. The compose file mounts that host
-folder into the container so the deletion reaches the real project directory.
-
 NVIDIA Container Toolkit is required. Accept FineVideo access and use a token
 that can write the workspace dataset, then:
 

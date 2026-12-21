@@ -32,11 +32,10 @@ COPY config ./config
 COPY train.py generate.py ./
 COPY girl_project_crop_512x512.jpg times_square_512_square.jpg waterfall_512_square.jpg ./
 COPY docker/entrypoint.sh /entrypoint.sh
-COPY cleanup_after_3_months.sh /cleanup_after_3_months.sh
 
 RUN poetry config virtualenvs.create false \
     && poetry install --only main --no-interaction --no-ansi \
-    && chmod +x /entrypoint.sh /cleanup_after_3_months.sh \
+    && chmod +x /entrypoint.sh \
     && mkdir -p /app/workspace
 
 VOLUME ["/app/workspace"]
