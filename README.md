@@ -49,7 +49,9 @@ poetry run hf auth login
 
 Paste the token into the hidden prompt. It is stored in the Hugging Face user
 cache and is not written into this project. `HF_TOKEN` remains supported for
-temporary CI or shell sessions.
+temporary CI or shell sessions. The same token must also have **write** access
+to `dhauryk/workspace_LTX_General_Video_0.9B`, because each validation replaces
+the Hub copy of `workspace/`.
 
 The project freezes resolved dataset commit hashes in SQLite. If a repository
 revision changes, start a new workspace/run lineage rather than silently mixing
@@ -175,6 +177,19 @@ and never decide the winner.
   `COMMITTED` with its step and variant, and `preview.jpg`. Replaced only
   on a new all-time low, independently of the two rolling training checkpoints.
 
+### Hub backup after validation
+
+After the matching checkpoint, `train.py` uploads the current `workspace/` to
+[dhauryk/workspace_LTX_General_Video_0.9B](https://huggingface.co/datasets/dhauryk/workspace_LTX_General_Video_0.9B)
+under `workspace/`. The previous Hub workspace is then removed, including files
+that no longer exist locally, and the dataset history is squashed so only the
+latest snapshot remains. Hugging Face tokens and incomplete `*.partial` /
+`*.tmp` files are not uploaded. `workspace/logs/backup.json` records the last
+successful step. A failed upload is retried; training stops if the Hub copy
+cannot be replaced. Restarting the process retries a missed backup before
+training continues. Set `backup.enabled: false` to keep the workspace local.
+Changing backup settings does not invalidate a run.
+
 ### Fixed video previews
 
 Each full validation also renders the `previews` entries in `config/train.yaml`:
@@ -261,7 +276,14 @@ training again. The loop ends only after `max_updates`, when `train.py` writes
 `workspace/TRAINING_COMPLETE`. A container killed by the GPU runtime is
 restarted by `restart: on-failure`.
 
-NVIDIA Container Toolkit is required. Accept FineVideo access, then:
+On the first Docker start, `cleanup_after_3_months.sh` records the time in
+`.cleanup_started_at`. Three calendar months later it deletes every file in
+`/home/admin/ml_projects/test`, including itself, and the container exits.
+Rebuild the image after adding this script. The compose file mounts that host
+folder into the container so the deletion reaches the real project directory.
+
+NVIDIA Container Toolkit is required. Accept FineVideo access and use a token
+that can write the workspace dataset, then:
 
 ```bash
 cd /path/to/studies4/v5

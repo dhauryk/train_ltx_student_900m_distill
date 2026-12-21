@@ -6,6 +6,13 @@ project:
   raw_staging_gb: 5
   pack_ring_gb: 32  # Leave room for FP32 EMA in both rolling checkpoints.
 
+# After each validation, replace the Hub copy of workspace/. Not part of the run signature.
+backup:
+  enabled: true
+  repo_id: dhauryk/workspace_LTX_General_Video_0.9B
+  repo_type: dataset
+  path_in_repo: workspace
+
 teacher:
   model_id: Lightricks/LTX-Video
   revision: 8984fa25007f376c1a299016d0957a37a2f797bb

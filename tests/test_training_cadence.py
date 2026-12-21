@@ -35,6 +35,7 @@ def test_short_packs_do_not_each_trigger_validation_or_drop_tail_at_limit(tmp_pa
         (obj.cursor.update, obj.cursor.pack_id, obj.cursor.record_offset)
     )
     obj.validate = lambda: evaluated.append(obj.cursor.update)
+    obj._backup_workspace = lambda: None
     try:
         for key, n in [("a", 2), ("b", 6)]:
             path = tmp_path / (key + ".pt")

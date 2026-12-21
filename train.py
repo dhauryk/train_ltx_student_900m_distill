@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from diffusers import LTXImageToVideoPipeline, LTXVideoTransformer3DModel
 
+from ltx09b.backup import retry_workspace_backup
 from ltx09b.config import TrainConfig, load_config
 from ltx09b.distill import condition
 from ltx09b.model import (
@@ -291,6 +292,7 @@ def main() -> None:
         if args.smoke_test:
             print("smoke:", trainer.smoke_test())
             return
+        retry_workspace_backup(config, state, trainer.cursor.update)
         while trainer.cursor.update < config.training.max_updates:
             if trainer.cursor.pack_id is not None:
                 pack = state.get_pack(trainer.cursor.pack_id)

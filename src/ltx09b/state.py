@@ -40,6 +40,10 @@ class StateDB:
     def close(self) -> None:
         self.connection.close()
 
+    def checkpoint_wal(self) -> None:
+        # TRUNCATE folds the WAL into the main file so a copied snapshot is complete.
+        self.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self.connection:

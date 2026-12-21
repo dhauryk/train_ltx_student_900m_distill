@@ -135,6 +135,23 @@ class PreviewConfig:
 
 
 @dataclass(frozen=True)
+class BackupConfig:
+    enabled: bool = True
+    repo_id: str = "dhauryk/workspace_LTX_General_Video_0.9B"
+    repo_type: str = "dataset"
+    path_in_repo: str = "workspace"
+
+    def __post_init__(self) -> None:
+        if self.repo_type not in ("dataset", "model"):
+            raise ValueError("backup.repo_type must be dataset or model")
+        if "/" not in self.repo_id or self.repo_id.startswith("/") or self.repo_id.endswith("/"):
+            raise ValueError("backup.repo_id must look like owner/name")
+        path = self.path_in_repo.strip("/")
+        if not path or path != self.path_in_repo or ".." in path.split("/"):
+            raise ValueError("backup.path_in_repo must be a relative folder name")
+
+
+@dataclass(frozen=True)
 class TrainConfig:
     root: Path
     project: ProjectConfig
@@ -145,6 +162,7 @@ class TrainConfig:
     validation: ValidationConfig
     generation: GenerationConfig
     previews: tuple[PreviewConfig, ...] = ()
+    backup: BackupConfig = BackupConfig()
 
     def digest(self) -> str:
         # Fixed visual controls are deliberately excluded: they never enter
@@ -169,6 +187,15 @@ class TrainConfig:
 
 def _source(raw: dict[str, Any]) -> SourceConfig:
     return SourceConfig(**raw)
+
+
+def _backup(raw: dict[str, Any] | None) -> BackupConfig:
+    if not raw:
+        return BackupConfig()
+    payload = dict(raw)
+    if "enabled" in payload and type(payload["enabled"]) is not bool:
+        raise ValueError("backup.enabled must be true or false")
+    return BackupConfig(**payload)
 
 
 def _previews(root: Path, entries: list[dict], default_seed: int) -> tuple[PreviewConfig, ...]:
@@ -221,6 +248,7 @@ def load_config(path: str | Path) -> TrainConfig:
         validation=ValidationConfig(**raw["validation"]),
         generation=GenerationConfig(**generation_raw),
         previews=_previews(root, raw.get("previews", []), generation_raw["seed"]),
+        backup=_backup(raw.get("backup")),
     )
     training = config.training
     val, gen = config.validation, config.generation

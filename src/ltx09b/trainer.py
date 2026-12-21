@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from diffusers import LTXImageToVideoPipeline, LTXVideoTransformer3DModel
 from PIL import Image
 
+from .backup import backup_workspace
 from .checkpoint import CheckpointManager, TrainingCursor
 from .config import TrainConfig
 from .distill import (
@@ -587,6 +588,9 @@ class DistillationTrainer:
             self.state.set_pack_status(pack["pack_id"], "deleted")
         return path
 
+    def _backup_workspace(self) -> None:
+        backup_workspace(self.config, self.state, self.cursor.update)
+
     def _save_best(self, candidate: LTXVideoTransformer3DModel, metrics: dict, preview: Path) -> None:
         target = self.config.project.workspace / "best"
         temporary = target.with_name("best.tmp")
@@ -767,8 +771,11 @@ class DistillationTrainer:
                 running.clear()
                 counts.clear()
             done = step >= training.max_updates
-            if updated and (step == min(training.checkpoint_every, training.validate_every)
-                            or step % training.validate_every == 0 or done):
+            validated = updated and (
+                step == min(training.checkpoint_every, training.validate_every)
+                or step % training.validate_every == 0 or done
+            )
+            if validated:
                 print("validation:", self.validate(), flush=True)
             # Keep packs replayable until committed. Under disk pressure commit
             # early rather than accumulating a large ring between saves.
@@ -777,6 +784,11 @@ class DistillationTrainer:
             ) >= self.config.project.pack_ring_gb * 1024**3 / 4
             if pressure or (updated and (step % training.checkpoint_every == 0 or done)):
                 self._checkpoint()
+            # Upload after the matching checkpoint so the Hub copy can resume.
+            if validated:
+                if not pressure and not (step % training.checkpoint_every == 0 or done):
+                    self._checkpoint()
+                self._backup_workspace()
             if done:
                 return True  # If only part of the pack was used, its offset is in the checkpoint.
         return False
