@@ -94,6 +94,10 @@ previews:
     image: girl_project_crop_512x512.jpg
     prompt: A woman blinks, smiles naturally and turns her head slightly as a gentle breeze moves her hair. The camera stays steady.
     seed: 42
+  - name: waterfall
+    image: waterfall_512_square.jpg
+    prompt: Multiple waterfalls rush over rocks into a pool. Water splashes, ripples spread, and jungle leaves sway gently in the wind. The camera remains completely still.
+    seed: 42
 
 generation:
   image: girl_project_crop_512x512.jpg
