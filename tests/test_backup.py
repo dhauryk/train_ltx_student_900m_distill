@@ -37,13 +37,20 @@ class FakeHub:
                 self.remote.add(relative)
         self.uploads.append((repo_id, repo_type, uploaded))
 
-    def upload_folder(self, folder_path, path_in_repo, ignore_patterns=None, **_kwargs):
+    def upload_folder(self, folder_path, path_in_repo, ignore_patterns=None, delete_patterns=None, **_kwargs):
         root = Path(folder_path)
         uploaded = []
         for relative in iter_workspace_files(root):
             remote = f"{path_in_repo}/{relative.as_posix()}"
             uploaded.append(remote)
             self.remote.add(remote)
+        if delete_patterns:
+            prefix = path_in_repo.rstrip("/") + "/"
+            wanted = set(uploaded)
+            stale = [path for path in list(self.remote) if path.startswith(prefix) and path not in wanted]
+            for path in stale:
+                self.remote.discard(path)
+                self.deleted.append(path)
         self.uploads.append((path_in_repo, uploaded))
 
     def list_repo_files(self, repo_id, repo_type=None):
@@ -118,6 +125,34 @@ def test_backup_replaces_remote_workspace_and_records_the_step(tmp_path, monkeyp
         state.close()
     status = json.loads((tmp_path / "logs" / "backup.json").read_text(encoding="utf-8"))
     assert status["step"] == 250
+
+
+def test_backup_waits_out_hub_commit_rate_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_test")
+    sleeps = []
+    monkeypatch.setattr("ltx09b.backup.time.sleep", lambda seconds: sleeps.append(seconds))
+    _seed_workspace(tmp_path)
+    config = _config(tmp_path)
+    state = StateDB(tmp_path / "state.sqlite")
+    hub = FakeHub()
+    original = hub.upload_folder
+    calls = {"n": 0}
+
+    def flaky_upload(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError(
+                "429 Client Error: Too Many Requests. You can retry this action in about 1 hour."
+            )
+        return original(**kwargs)
+
+    hub.upload_folder = flaky_upload
+    try:
+        assert backup_workspace(config, state, 19000, api=hub)
+        assert last_backup_step(config) == 19000
+        assert sleeps == [3660]
+    finally:
+        state.close()
 
 
 def test_wal_checkpoint_keeps_sqlite_readable(tmp_path):

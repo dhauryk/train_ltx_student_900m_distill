@@ -18,8 +18,9 @@ _SKIP_FILE_NAMES = {"token", "stored_tokens", "token.json"}
 _SKIP_SUFFIXES = {".tmp", ".partial"}
 _STAGE_NAME = ".hf_upload"
 _STATUS_NAME = "backup.json"
-_DELETE_BATCH = 100
 _ATTEMPTS = 3
+_RATE_LIMIT_ATTEMPTS = 6
+_RATE_LIMIT_WAIT = 3660
 
 
 def _token() -> str | None:
@@ -111,7 +112,34 @@ def _require_write_access(api: HfApi, config: TrainConfig) -> None:
     api.auth_check(config.backup.repo_id, repo_type=config.backup.repo_type)
 
 
-def _upload_staged(api: HfApi, config: TrainConfig, stage: Path) -> None:
+def _is_rate_limited(error: BaseException) -> bool:
+    text = str(error).lower()
+    return "429" in text or "too many requests" in text or "rate limit" in text
+
+
+def _rate_limit_wait(error: BaseException) -> int:
+    text = str(error).lower()
+    if "1 hour" in text or "about 1 hour" in text:
+        return _RATE_LIMIT_WAIT
+    return _RATE_LIMIT_WAIT
+
+
+def _upload_folder(api: HfApi, config: TrainConfig, step: int) -> list[str]:
+    workspace = config.project.workspace
+    uploaded = [path.as_posix() for path in iter_workspace_files(workspace)]
+    api.upload_folder(
+        repo_id=config.backup.repo_id,
+        folder_path=workspace,
+        path_in_repo=config.backup.path_in_repo,
+        repo_type=config.backup.repo_type,
+        ignore_patterns=_ignore_patterns(),
+        delete_patterns=["*"],
+        commit_message=f"Replace workspace at step {step}",
+    )
+    return uploaded
+
+
+def _upload_large(api: HfApi, config: TrainConfig, stage: Path) -> None:
     api.upload_large_folder(
         repo_id=config.backup.repo_id,
         folder_path=stage,
@@ -122,33 +150,19 @@ def _upload_staged(api: HfApi, config: TrainConfig, stage: Path) -> None:
     )
 
 
-def _upload_direct(api: HfApi, config: TrainConfig) -> list[str]:
-    workspace = config.project.workspace
-    uploaded = [path.as_posix() for path in iter_workspace_files(workspace)]
-    api.upload_folder(
-        repo_id=config.backup.repo_id,
-        folder_path=workspace,
-        path_in_repo=config.backup.path_in_repo,
-        repo_type=config.backup.repo_type,
-        ignore_patterns=_ignore_patterns(),
-        commit_message="Upload workspace snapshot",
-    )
-    return uploaded
-
-
 def _delete_stale(api: HfApi, config: TrainConfig, uploaded: list[str]) -> None:
     prefix = config.backup.path_in_repo.rstrip("/") + "/"
     wanted = {prefix + name for name in uploaded}
     remote = api.list_repo_files(config.backup.repo_id, repo_type=config.backup.repo_type)
     stale = [path for path in remote if path.startswith(prefix) and path not in wanted]
-    for offset in range(0, len(stale), _DELETE_BATCH):
-        batch = stale[offset:offset + _DELETE_BATCH]
-        api.create_commit(
-            repo_id=config.backup.repo_id,
-            repo_type=config.backup.repo_type,
-            operations=[CommitOperationDelete(path_in_repo=path) for path in batch],
-            commit_message="Delete previous workspace files",
-        )
+    if not stale:
+        return
+    api.create_commit(
+        repo_id=config.backup.repo_id,
+        repo_type=config.backup.repo_type,
+        operations=[CommitOperationDelete(path_in_repo=path) for path in stale],
+        commit_message="Delete previous workspace files",
+    )
 
 
 def _squash_history(api: HfApi, config: TrainConfig, step: int) -> None:
@@ -164,12 +178,14 @@ def _publish(api: HfApi, config: TrainConfig, step: int) -> None:
     stage = None
     try:
         try:
+            _upload_folder(api, config, step)
+        except Exception as error:
+            if _is_rate_limited(error):
+                raise
+            print(f"backup: folder upload failed, retrying as a large folder: {error}", flush=True)
             stage, uploaded = _stage_workspace(workspace, config.backup.path_in_repo)
-        except OSError:
-            uploaded = _upload_direct(api, config)
-        else:
-            _upload_staged(api, config, stage)
-        _delete_stale(api, config, uploaded)
+            _upload_large(api, config, stage)
+            _delete_stale(api, config, uploaded)
         try:
             _squash_history(api, config, step)
         except Exception as error:  # noqa: BLE001 — Hub squash is best-effort after a complete tree.
@@ -197,7 +213,9 @@ def backup_workspace(
     state.checkpoint_wal()
     hub = api or HfApi(token=_token())
     last_error: Exception | None = None
-    for attempt in range(1, _ATTEMPTS + 1):
+    attempt = 0
+    rate_waits = 0
+    while attempt < _ATTEMPTS:
         try:
             _require_write_access(hub, config)
             print(
@@ -210,6 +228,17 @@ def backup_workspace(
             return True
         except Exception as error:  # noqa: BLE001 — retry Hub and filesystem failures.
             last_error = error
+            if _is_rate_limited(error) and rate_waits < _RATE_LIMIT_ATTEMPTS:
+                rate_waits += 1
+                wait = _rate_limit_wait(error)
+                print(
+                    f"backup: Hub commit rate limit, waiting {wait}s "
+                    f"({rate_waits}/{_RATE_LIMIT_ATTEMPTS})",
+                    flush=True,
+                )
+                time.sleep(wait)
+                continue
+            attempt += 1
             print(f"backup: attempt {attempt}/{_ATTEMPTS} failed: {error}", flush=True)
             if attempt < _ATTEMPTS:
                 time.sleep(min(30, 5 * attempt))

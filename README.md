@@ -185,9 +185,12 @@ under `workspace/`. The previous Hub workspace is then removed, including files
 that no longer exist locally, and the dataset history is squashed so only the
 latest snapshot remains. Hugging Face tokens and incomplete `*.partial` /
 `*.tmp` files are not uploaded. `workspace/logs/backup.json` records the last
-successful step. A failed upload is retried; training stops if the Hub copy
-cannot be replaced. Restarting the process retries a missed backup before
-training continues. Set `backup.enabled: false` to keep the workspace local.
+successful step. The snapshot is uploaded as one folder commit so the Hub
+limit of 128 commits per hour is not exhausted. If the Hub still returns 429,
+training waits about an hour and retries. A failed upload is retried; training
+stops if the Hub copy cannot be replaced. Restarting the process retries a
+missed backup before training continues. Set `backup.enabled: false` to keep
+the workspace local.
 Changing backup settings does not invalidate a run.
 
 ### Fixed video previews
