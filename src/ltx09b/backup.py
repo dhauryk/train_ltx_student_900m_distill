@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
 
-from huggingface_hub import CommitOperationDelete, HfApi, get_token
+from huggingface_hub import HfApi, get_token
 
 from .config import TrainConfig
 from .state import StateDB
@@ -69,25 +70,6 @@ def iter_workspace_files(workspace: Path) -> list[Path]:
     return sorted(files)
 
 
-def _stage_workspace(workspace: Path, path_in_repo: str) -> tuple[Path, list[str]]:
-    stage = workspace / _STAGE_NAME
-    if stage.exists():
-        shutil.rmtree(stage)
-    destination = stage / path_in_repo
-    uploaded = []
-    try:
-        for relative in iter_workspace_files(workspace):
-            source = workspace / relative
-            target = destination / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.link(source, target)
-            uploaded.append(relative.as_posix())
-    except OSError:
-        shutil.rmtree(stage, ignore_errors=True)
-        raise
-    return stage, uploaded
-
-
 def _ignore_patterns() -> list[str]:
     return [
         f"{_STAGE_NAME}/**",
@@ -119,8 +101,18 @@ def _is_rate_limited(error: BaseException) -> bool:
 
 def _rate_limit_wait(error: BaseException) -> int:
     text = str(error).lower()
-    if "1 hour" in text or "about 1 hour" in text:
-        return _RATE_LIMIT_WAIT
+    match = re.search(
+        r"retry this action in (?:about )?(\d+)\s*(second|seconds|minute|minutes|hour|hours)",
+        text,
+    )
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2)
+        if unit.startswith("hour"):
+            return amount * 3600 + 60
+        if unit.startswith("minute"):
+            return amount * 60 + 30
+        return amount + 5
     return _RATE_LIMIT_WAIT
 
 
@@ -139,32 +131,6 @@ def _upload_folder(api: HfApi, config: TrainConfig, step: int) -> list[str]:
     return uploaded
 
 
-def _upload_large(api: HfApi, config: TrainConfig, stage: Path) -> None:
-    api.upload_large_folder(
-        repo_id=config.backup.repo_id,
-        folder_path=stage,
-        repo_type=config.backup.repo_type,
-        ignore_patterns=[".cache/**", "**/.cache/**"],
-        print_report=True,
-        print_report_every=60,
-    )
-
-
-def _delete_stale(api: HfApi, config: TrainConfig, uploaded: list[str]) -> None:
-    prefix = config.backup.path_in_repo.rstrip("/") + "/"
-    wanted = {prefix + name for name in uploaded}
-    remote = api.list_repo_files(config.backup.repo_id, repo_type=config.backup.repo_type)
-    stale = [path for path in remote if path.startswith(prefix) and path not in wanted]
-    if not stale:
-        return
-    api.create_commit(
-        repo_id=config.backup.repo_id,
-        repo_type=config.backup.repo_type,
-        operations=[CommitOperationDelete(path_in_repo=path) for path in stale],
-        commit_message="Delete previous workspace files",
-    )
-
-
 def _squash_history(api: HfApi, config: TrainConfig, step: int) -> None:
     api.super_squash_history(
         config.backup.repo_id,
@@ -174,28 +140,16 @@ def _squash_history(api: HfApi, config: TrainConfig, step: int) -> None:
 
 
 def _publish(api: HfApi, config: TrainConfig, step: int) -> None:
-    workspace = config.project.workspace
-    stage = None
+    leftover = config.project.workspace / _STAGE_NAME
+    if leftover.exists():
+        shutil.rmtree(leftover, ignore_errors=True)
+    # One folder commit. upload_large_folder splits the snapshot into many
+    # commits and exhausts the Hub limit of 128 commits per hour.
+    _upload_folder(api, config, step)
     try:
-        try:
-            _upload_folder(api, config, step)
-        except Exception as error:
-            if _is_rate_limited(error):
-                raise
-            print(f"backup: folder upload failed, retrying as a large folder: {error}", flush=True)
-            stage, uploaded = _stage_workspace(workspace, config.backup.path_in_repo)
-            _upload_large(api, config, stage)
-            _delete_stale(api, config, uploaded)
-        try:
-            _squash_history(api, config, step)
-        except Exception as error:  # noqa: BLE001 — Hub squash is best-effort after a complete tree.
-            print(f"backup: history squash failed: {error}", flush=True)
-    finally:
-        if stage is not None:
-            shutil.rmtree(stage, ignore_errors=True)
-        leftover = workspace / _STAGE_NAME
-        if leftover.exists():
-            shutil.rmtree(leftover, ignore_errors=True)
+        _squash_history(api, config, step)
+    except Exception as error:  # noqa: BLE001 — Hub squash is best-effort after a complete tree.
+        print(f"backup: history squash failed: {error}", flush=True)
 
 
 def backup_workspace(

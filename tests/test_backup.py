@@ -142,7 +142,7 @@ def test_backup_waits_out_hub_commit_rate_limit(tmp_path, monkeypatch):
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError(
-                "429 Client Error: Too Many Requests. You can retry this action in about 1 hour."
+                "429 Client Error: Too Many Requests. You can retry this action in 11 minutes."
             )
         return original(**kwargs)
 
@@ -150,7 +150,7 @@ def test_backup_waits_out_hub_commit_rate_limit(tmp_path, monkeypatch):
     try:
         assert backup_workspace(config, state, 19000, api=hub)
         assert last_backup_step(config) == 19000
-        assert sleeps == [3660]
+        assert sleeps == [690]
     finally:
         state.close()
 

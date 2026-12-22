@@ -187,7 +187,7 @@ latest snapshot remains. Hugging Face tokens and incomplete `*.partial` /
 `*.tmp` files are not uploaded. `workspace/logs/backup.json` records the last
 successful step. The snapshot is uploaded as one folder commit so the Hub
 limit of 128 commits per hour is not exhausted. If the Hub still returns 429,
-training waits about an hour and retries. A failed upload is retried; training
+training waits for the retry time in the Hub error and tries again. A failed upload is retried; training
 stops if the Hub copy cannot be replaced. Restarting the process retries a
 missed backup before training continues. Set `backup.enabled: false` to keep
 the workspace local.
