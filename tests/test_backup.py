@@ -78,6 +78,9 @@ def _seed_workspace(tmp_path):
     (tmp_path / "best" / "COMMITTED").write_text("{}", encoding="utf-8")
     (tmp_path / "validation.pt").write_bytes(b"validation")
     (tmp_path / "cache" / "token").write_text("secret", encoding="utf-8")
+    xet = tmp_path / "cache" / "xet" / "staging" / "shard-session" / "xorb_metadata"
+    xet.mkdir(parents=True)
+    (xet / "deadbeef.mdb").write_bytes(b"tmp")
     (tmp_path / "raw" / "shard.partial").write_bytes(b"partial")
     (tmp_path / "logs" / "validation.jsonl").write_text("{}\n", encoding="utf-8")
 
@@ -99,6 +102,7 @@ def test_workspace_listing_skips_secrets_and_partial_downloads(tmp_path):
     assert "validation.pt" in names
     assert "state.sqlite" in names
     assert "cache/token" not in names
+    assert "cache/xet/staging/shard-session/xorb_metadata/deadbeef.mdb" not in names
     assert "raw/shard.partial" not in names
 
 
@@ -115,6 +119,7 @@ def test_backup_replaces_remote_workspace_and_records_the_step(tmp_path, monkeyp
         assert "workspace/best/COMMITTED" in hub.remote
         assert "workspace/validation.pt" in hub.remote
         assert "workspace/cache/token" not in hub.remote
+        assert "workspace/cache/xet/staging/shard-session/xorb_metadata/deadbeef.mdb" not in hub.remote
         assert "workspace/old.bin" not in hub.remote
         assert "workspace/old.bin" in hub.deleted
         assert ".gitattributes" in hub.remote
