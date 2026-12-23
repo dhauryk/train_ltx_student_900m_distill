@@ -14,7 +14,7 @@ from huggingface_hub import HfApi, get_token
 from .config import TrainConfig
 from .state import StateDB
 
-_SKIP_DIRS = {".hf_upload", ".locks", "__pycache__"}
+_SKIP_DIRS = {".hf_upload", ".locks", "__pycache__", "xet", "staging"}
 _SKIP_FILE_NAMES = {"token", "stored_tokens", "token.json"}
 _SKIP_SUFFIXES = {".tmp", ".partial"}
 _STAGE_NAME = ".hf_upload"
@@ -75,6 +75,10 @@ def _ignore_patterns() -> list[str]:
         f"{_STAGE_NAME}/**",
         f"{_STAGE_NAME}/*",
         ".locks/**",
+        "cache/.locks/**",
+        "cache/xet/**",
+        "cache/xet/*",
+        "**/staging/**",
         "**/__pycache__/**",
         "**/token",
         "**/stored_tokens",
